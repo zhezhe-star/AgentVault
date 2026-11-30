@@ -287,7 +287,7 @@ func (s *Server) EnableUsage(u *usage.Store) { s.usageStore = u }
 
 // consoleHandler builds the console handler against current state.
 func (s *Server) consoleHandler() http.Handler {
-	return console.Handler(s.store, s.usageStore, app.KeyRef)
+	return console.Handler(s.store, s.usageStore, app.KeyRef, s.secret, s.svc)
 }
 
 // EnableQuotas turns on rolling-window token enforcement backed by the

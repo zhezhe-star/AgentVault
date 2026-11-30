@@ -217,7 +217,7 @@ func keyCmd() *cobra.Command {
 func readSecret(cmd *cobra.Command) (string, error) {
 	in := cmd.InOrStdin()
 	if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
-		fmt.Fprint(os.Stderr, "paste API key (input hidden): ")
+		fmt.Fprint(os.Stderr, "paste API key (input hidden; or pipe it in, e.g. `pbpaste | agentvault provider add-key <provider-id> --key-id <slot>`): ")
 		raw, err := term.ReadPassword(int(f.Fd()))
 		fmt.Fprintln(os.Stderr)
 		if err != nil {
