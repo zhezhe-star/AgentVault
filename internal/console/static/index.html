@@ -21,10 +21,49 @@
 <h1>AgentVault 控制台</h1>
 <p>Provider → Key → 模型 三级视图（数据来自本地库，token 用量自 M3 起累计）</p>
 <div id="overview"><span class="empty">加载中…</span></div>
+<h2>添加 key</h2>
+<p>从厂商后台复制密钥后直接粘贴保存（与 <code>agentvault provider add-key</code> 相同存储路径：密钥进钥匙链，库中只存引用）。</p>
+<div class="provider" id="addkey">
+  <label>Provider:
+    <select id="addkey-provider"><option value="">加载中…</option></select>
+  </label>
+  <label>槽位名 (key-id): <input id="addkey-keyid" type="text" placeholder="primary"></label>
+  <label>密钥: <textarea id="addkey-secret" rows="3" placeholder="在此粘贴 API key（粘贴后不会回显保存）"></textarea></label>
+  <button onclick="addKey()">保存到钥匙链</button>
+  <div id="addkey-result"></div>
+</div>
 <h2>待决策溢出候选</h2>
 <p>auto 模式下配额进入高档/危急档产生的 DeepSeek 溢出候选（切换前需 owner 批准，设计稿 §7）</p>
 <div id="pending"><span class="empty">加载中…</span></div>
 <script>
+async function addKey() {
+  const el = document.getElementById('addkey-result');
+  const provider = document.getElementById('addkey-provider').value;
+  const keyId = document.getElementById('addkey-keyid').value.trim();
+  const secretEl = document.getElementById('addkey-secret');
+  const secret = secretEl.value.trim();
+  if (!provider || !keyId || !secret) {
+    el.innerHTML = '<span class="status-revoked">provider、槽位名和密钥都必填</span>';
+    return;
+  }
+  try {
+    const res = await fetch('/console/api/keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider_id: provider, key_id: keyId, secret })
+    });
+    const txt = await res.text();
+    let data = {};
+    try { data = JSON.parse(txt); } catch { data = { error: txt }; }
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    el.innerHTML = '<span class="status-active">已保存 ' + data.key.ref + '</span>';
+    secretEl.value = ''; // 不保留粘贴内容
+    load();
+  } catch (e) {
+    el.innerHTML = '<span class="status-revoked">保存失败：' + e.message + '</span>';
+    secretEl.value = ''; // 失败也清空，避免明文滞留页面
+  }
+}
 async function decide(id, decision) {
   await fetch('/console/api/pending', {
     method: 'POST',
@@ -62,6 +101,11 @@ async function load() {
     const res = await fetch('/console/api/overview');
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
+    const sel = document.getElementById('addkey-provider');
+    if (data.providers && data.providers.length > 0) {
+      sel.innerHTML = data.providers.map(p =>
+        `<option value="${p.id}">${p.name} (${p.id})</option>`).join('');
+    }
     if (!data.providers || data.providers.length === 0) {
       el.innerHTML = '<span class="empty">尚未注册任何 provider（agentvault provider add …）</span>';
       return;
