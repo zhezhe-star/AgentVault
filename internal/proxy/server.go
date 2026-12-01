@@ -503,7 +503,10 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 	if !isLoopbackHost(addr) {
 		return fmt.Errorf("proxy: refusing to bind non-loopback address %q", addr)
 	}
-	ln, err := net.Listen("tcp", addr)
+	// SO_REUSEPORT (see listenReusePort): lets the next deploy bind the
+	// same port before this process exits, so handoff never refuses a
+	// connection.
+	ln, err := listenReusePort(addr)
 	if err != nil {
 		return fmt.Errorf("proxy: listen %s: %w", addr, err)
 	}
