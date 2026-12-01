@@ -308,7 +308,10 @@ func TestConcurrency429UsesShortCooldown(t *testing.T) {
 	resp := postChat(t, base, "test-model")
 	resp.Body.Close()
 
-	ra := srv.router.retryAfter()
+	ra, quota := srv.router.retryAfter()
+	if quota {
+		t.Fatal("plain 429 reported as quota-class")
+	}
 	if ra <= 0 || ra > DefaultShortCooldown {
 		t.Fatalf("retryAfter = %v, want short cooldown (0, %v]", ra, DefaultShortCooldown)
 	}
@@ -330,14 +333,16 @@ func TestRetryAfterHeaderSetsCooldown(t *testing.T) {
 	resp.Body.Close()
 
 	// Ceil to seconds: 7s remaining minus a hair of test latency stays 7.
-	if ra := srv.router.retryAfter(); ra != 7*time.Second {
+	if ra, _ := srv.router.retryAfter(); ra != 7*time.Second {
 		t.Fatalf("retryAfter = %v, want 7s from upstream Retry-After", ra)
 	}
 }
 
-// Scenario 4: quota-worded 429s keep the long cooldown, and sustained 429s
-// still escalate to the breaker (unchanged behavior).
-func TestQuota429LongCooldownAndBreakerEscalation(t *testing.T) {
+// Scenario 4: quota-worded 429s take the long (quota) cooldown and do NOT
+// escalate the breaker — account-level exhaustion is unaffected by key or
+// model switching, so quota hits are deliberately excluded from breaker
+// accounting (concurrency 429s still escalate; see TestFailShortCooldownGrading).
+func TestQuota429LongCooldownNoBreaker(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		fmt.Fprint(w, `{"error":{"message":"insufficient quota for this key"}}`)
@@ -349,26 +354,29 @@ func TestQuota429LongCooldownAndBreakerEscalation(t *testing.T) {
 
 	resp := postChat(t, base, "test-model")
 	resp.Body.Close()
-	if ra := srv.router.retryAfter(); ra <= DefaultShortCooldown {
-		t.Fatalf("quota 429 retryAfter = %v, want long cooldown", ra)
+	ra, quota := srv.router.retryAfter()
+	if !quota || ra <= DefaultShortCooldown {
+		t.Fatalf("quota 429 retryAfter = (%v, %v), want long quota-class cooldown", ra, quota)
 	}
 
 	// Keep hitting it: with the cooldown shrunk to near zero every request
-	// reaches the upstream again, so consecutive 429s escalate to the breaker.
+	// reaches the upstream again — and still never trips the breaker.
 	srv.router.cooldown = time.Millisecond
+	srv.router.quotaCooldown = time.Millisecond
 	// Clear the long cooldown left by the first request so the loop's
 	// requests actually reach the upstream again.
 	srv.router.mu.Lock()
 	srv.router.cooldowns = map[string]time.Time{}
+	srv.router.quotaHot = map[string]bool{}
 	srv.router.fails = map[string]int{}
 	srv.router.mu.Unlock()
-	for i := 0; i < BreakerThreshold; i++ {
+	for i := 0; i < BreakerThreshold*2; i++ {
 		resp := postChat(t, base, "test-model")
 		resp.Body.Close()
 		time.Sleep(5 * time.Millisecond) // let the 1ms cooldown expire
 	}
-	if srv.router.breakerCount() != 1 {
-		t.Fatalf("breaker count = %d, want 1 after %d quota 429s", srv.router.breakerCount(), BreakerThreshold)
+	if srv.router.breakerCount() != 0 {
+		t.Fatalf("breaker count = %d, want 0: quota 429s must not escalate the breaker", srv.router.breakerCount())
 	}
 }
 

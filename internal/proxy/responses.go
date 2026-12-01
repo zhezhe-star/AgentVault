@@ -577,7 +577,8 @@ func (s *Server) forwardResponses(w http.ResponseWriter, r *http.Request, req *r
 			} else if attempted == 0 {
 				// Every key is cooling down: 429 so clients retry, and
 				// record it so throttling is visible.
-				writeCooldown429(w, req.Model, s.router.retryAfter())
+				ra, quota := s.router.retryAfter()
+				writeCooldown429(w, req.Model, ra, quota)
 				s.recordUsageCtx(r.Context(), usage.Record{
 					Model:    req.Model,
 					Protocol: protocol, Status: http.StatusTooManyRequests,
