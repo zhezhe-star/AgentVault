@@ -36,6 +36,24 @@ type Record struct {
 	CacheRebindCost int64     `json:"cache_rebind_cost"`
 	OffPeak         bool      `json:"off_peak"`
 	CreatedAt       time.Time `json:"created_at"`
+	// UpstreamBody carries a truncated slice (MaxUpstreamBody bytes) of an
+	// upstream error response body — populated on upstream 429s so the
+	// quota-vs-concurrency classification can be calibrated against real
+	// provider payloads. It is never relayed to clients.
+	UpstreamBody string `json:"upstream_body,omitempty"`
+}
+
+// MaxUpstreamBody caps how many bytes of an upstream error body are
+// persisted per record.
+const MaxUpstreamBody = 512
+
+// TruncateBody clips b to MaxUpstreamBody bytes (raw prefix, not
+// rune-aware: the body is diagnostic material, not user-facing text).
+func TruncateBody(b []byte) string {
+	if len(b) > MaxUpstreamBody {
+		b = b[:MaxUpstreamBody]
+	}
+	return string(b)
 }
 
 // Store wraps the SQLite database for usage writes/reads.
@@ -95,6 +113,7 @@ func Open(path string) (*Store, error) {
 		{"overflow", `ALTER TABLE usage_records ADD COLUMN overflow INTEGER NOT NULL DEFAULT 0`},
 		{"cache_rebind_cost", `ALTER TABLE usage_records ADD COLUMN cache_rebind_cost INTEGER NOT NULL DEFAULT 0`},
 		{"off_peak", `ALTER TABLE usage_records ADD COLUMN off_peak INTEGER NOT NULL DEFAULT 0`},
+		{"upstream_body", `ALTER TABLE usage_records ADD COLUMN upstream_body TEXT NOT NULL DEFAULT ''`},
 	} {
 		exists, err := columnExists(db, "usage_records", col.name)
 		if err != nil {
@@ -134,12 +153,12 @@ func (s *Store) Insert(r Record) error {
 	}
 	_, err := s.db.Exec(`INSERT INTO usage_records
 		(created_at, provider_id, key_id, model, protocol, status, tokens_in, tokens_out, latency_ms,
-		 task_tier, matched_rule, decision_reason, via_manual, overflow, cache_rebind_cost, off_peak)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 task_tier, matched_rule, decision_reason, via_manual, overflow, cache_rebind_cost, off_peak, upstream_body)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.CreatedAt.Format(time.RFC3339Nano), r.ProviderID, r.KeyID, r.Model,
 		r.Protocol, r.Status, r.TokensIn, r.TokensOut, r.LatencyMS,
 		r.TaskTier, r.MatchedRule, r.DecisionReason, boolInt(r.ViaManual),
-		boolInt(r.Overflow), r.CacheRebindCost, boolInt(r.OffPeak))
+		boolInt(r.Overflow), r.CacheRebindCost, boolInt(r.OffPeak), r.UpstreamBody)
 	if err != nil {
 		return fmt.Errorf("usage: insert: %w", err)
 	}
@@ -186,7 +205,7 @@ func (s *Store) QueryFilter(f Filter) ([]Record, error) {
 	}
 	args = append(args, f.Limit)
 	rows, err := s.db.Query(`SELECT created_at, provider_id, key_id, model, protocol, status, tokens_in, tokens_out, latency_ms,
-		task_tier, matched_rule, decision_reason, via_manual, overflow, cache_rebind_cost, off_peak
+		task_tier, matched_rule, decision_reason, via_manual, overflow, cache_rebind_cost, off_peak, upstream_body
 		FROM usage_records WHERE `+strings.Join(where, " AND ")+` ORDER BY id DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("usage: query: %w", err)
@@ -199,7 +218,7 @@ func (s *Store) QueryFilter(f Filter) ([]Record, error) {
 		var viaManual, overflow, offPeak int
 		if err := rows.Scan(&created, &r.ProviderID, &r.KeyID, &r.Model, &r.Protocol,
 			&r.Status, &r.TokensIn, &r.TokensOut, &r.LatencyMS,
-			&r.TaskTier, &r.MatchedRule, &r.DecisionReason, &viaManual, &overflow, &r.CacheRebindCost, &offPeak); err != nil {
+			&r.TaskTier, &r.MatchedRule, &r.DecisionReason, &viaManual, &overflow, &r.CacheRebindCost, &offPeak, &r.UpstreamBody); err != nil {
 			return nil, fmt.Errorf("usage: scan: %w", err)
 		}
 		r.ViaManual, r.Overflow, r.OffPeak = viaManual == 1, overflow == 1, offPeak == 1
