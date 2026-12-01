@@ -25,9 +25,9 @@ import (
 	"github.com/zhezhe-star/AgentVault/internal/usage"
 )
 
-// registerServeCommands attaches serve/stop/status to the root.
+// registerServeCommands attaches serve/stop/status/deploy to the root.
 func registerServeCommands(root *cobra.Command) {
-	root.AddCommand(serveCmd(), stopCmd(), statusCmd())
+	root.AddCommand(serveCmd(), stopCmd(), statusCmd(), deployCmd())
 }
 
 // decodeJSON reads and decodes a JSON body.
@@ -44,6 +44,7 @@ const defaultListenAddr = "127.0.0.1:8787"
 func serveCmd() *cobra.Command {
 	var addr string
 	var daemon bool
+	var takeover bool
 	var queueTimeout time.Duration
 	var quotaPoll bool
 	var quotaProvider string
@@ -80,13 +81,18 @@ func serveCmd() *cobra.Command {
 				OffPeakFactor:    offpeakFactor,
 			}
 			if daemon {
-				return spawnDaemon(cfg, addr, opts)
+				return spawnDaemon(cfg, addr, opts, takeover)
 			}
 			return runProxy(cfg, addr, opts)
 		},
 	}
 	cmd.Flags().StringVar(&addr, "addr", defaultListenAddr, "loopback address to bind")
 	cmd.Flags().BoolVar(&daemon, "daemon", false, "fork into background and return")
+	// takeover skips the already-running guard: deploy's hot handoff starts
+	// the replacement while the old instance is still serving, so a live
+	// pid file is expected, not an error.
+	cmd.Flags().BoolVar(&takeover, "takeover", false,
+		"allow starting alongside a running proxy (deploy hot handoff)")
 	cmd.Flags().DurationVar(&queueTimeout, "queue-timeout", proxy.DefaultQueueTimeout,
 		"max wait in the concurrency queue before answering 429 (e.g. 120s)")
 	cmd.Flags().BoolVar(&quotaPoll, "quota-poll", true,
@@ -131,10 +137,13 @@ func (o serveOptions) execArgs(addr string) []string {
 }
 
 // spawnDaemon re-executes this binary with --daemon detached, writing the
-// child's pid file, then returns immediately.
-func spawnDaemon(cfg app.Config, addr string, opts serveOptions) error {
-	if running := readPid(cfg); running > 0 {
-		return fmt.Errorf("proxy already running (pid %d)", running)
+// child's pid file, then returns immediately. takeover=true skips the
+// already-running guard (deploy hot handoff starts beside the old instance).
+func spawnDaemon(cfg app.Config, addr string, opts serveOptions, takeover bool) error {
+	if !takeover {
+		if running := readPid(cfg); running > 0 {
+			return fmt.Errorf("proxy already running (pid %d)", running)
+		}
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -221,7 +230,14 @@ func runProxy(cfg app.Config, addr string, opts serveOptions) error {
 	// Best-effort pid file so status/stop work for foreground runs too.
 	pid := os.Getpid()
 	_ = os.WriteFile(pidFilePath(cfg), []byte(strconv.Itoa(pid)), 0o600)
-	defer os.Remove(pidFilePath(cfg))
+	// Only remove the pid file if it still names us: during a deploy hot
+	// handoff the replacement process rewrites it before this (old) process
+	// exits, and blindly removing it would orphan the running proxy.
+	defer func() {
+		if readPid(cfg) == pid {
+			_ = os.Remove(pidFilePath(cfg))
+		}
+	}()
 
 	fmt.Printf("agentvault proxy listening on http://%s (pid %d)\n", addr, pid)
 	return proxySrv.ListenAndServe(ctx, addr)
