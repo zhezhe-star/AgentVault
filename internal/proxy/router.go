@@ -22,6 +22,13 @@ const DefaultCooldown = 60 * time.Second
 // needlessly starve single-key setups.
 const DefaultShortCooldown = 2 * time.Second
 
+// DefaultQuotaCooldown is the sit-out for account-level quota/threshold
+// 429s when the upstream sends no Retry-After. Quota windows recharge in
+// minutes-to-hours, not seconds, so a short cooldown just burns retries;
+// when several keys share one account they exhaust together, so this is
+// also roughly how long clients are told to wait.
+const DefaultQuotaCooldown = 5 * time.Minute
+
 // BreakerThreshold is the number of consecutive failures that trips the
 // circuit breaker for a key.
 const BreakerThreshold = 3
@@ -59,6 +66,11 @@ type router struct {
 	breakerOpen time.Duration // test hook; defaults to BreakerOpenDuration
 	// cooldowns tracks keys currently sitting out, keyed by provider/key.
 	cooldowns map[string]time.Time
+	// quotaHot marks cooling keys whose cooldown is a quota sit-out (not a
+	// plain/breaker cooldown) so retryAfter can report the failure class.
+	quotaHot map[string]bool
+	// quotaCooldown is the default quota sit-out; overridable in tests.
+	quotaCooldown time.Duration
 	// fails counts consecutive failures per key; reaching
 	// BreakerThreshold opens the breaker (a longer cooldown).
 	fails map[string]int
@@ -77,14 +89,16 @@ type router struct {
 
 func newRouter(store *provider.Store, cooldown time.Duration) *router {
 	return &router{
-		store:       store,
-		cooldown:    cooldown,
-		breakerOpen: BreakerOpenDuration,
-		cooldowns:   map[string]time.Time{},
-		fails:       map[string]int{},
-		breaker:     map[string]bool{},
-		rr:          map[string]int{},
-		gate:        newGate(),
+		store:         store,
+		cooldown:      cooldown,
+		breakerOpen:   BreakerOpenDuration,
+		cooldowns:     map[string]time.Time{},
+		quotaHot:      map[string]bool{},
+		quotaCooldown: DefaultQuotaCooldown,
+		fails:         map[string]int{},
+		breaker:       map[string]bool{},
+		rr:            map[string]int{},
+		gate:          newGate(),
 	}
 }
 
@@ -426,12 +440,23 @@ type failOption func(*failOpts)
 
 type failOpts struct {
 	cooldown time.Duration
+	quota    bool
 }
 
 // withCooldown overrides the sit-out duration (e.g. a short cooldown for
 // concurrency-throttle 429s, or the upstream's own Retry-After value).
 func withCooldown(d time.Duration) failOption {
 	return func(o *failOpts) { o.cooldown = d }
+}
+
+// withQuota marks the failure as account-level quota exhaustion: the key
+// sits out for the quota cooldown (Retry-After when the caller resolved a
+// longer one) and does NOT increment the breaker counter — switching keys
+// or models cannot help when the account itself is throttled, so treating
+// quota hits as breaker failures would open breakers pointlessly and mask
+// real per-key health.
+func withQuota() failOption {
+	return func(o *failOpts) { o.quota = true }
 }
 
 // fail puts a key into cooldown (429 or upstream 5xx). Consecutive
@@ -447,6 +472,16 @@ func (r *router) fail(c candidate, opts ...failOption) {
 		f(&o)
 	}
 	id := c.providerID + "/" + c.keyID
+	if o.quota {
+		// Account-level exhaustion: long sit-out, no breaker accounting.
+		d := o.cooldown
+		if d <= 0 {
+			d = r.quotaCooldown
+		}
+		r.cooldowns[id] = time.Now().Add(d)
+		r.quotaHot[id] = true
+		return
+	}
 	r.fails[id]++
 	if r.fails[id] >= BreakerThreshold {
 		r.cooldowns[id] = time.Now().Add(r.breakerOpen)
@@ -467,6 +502,7 @@ func (r *router) success(c candidate) {
 	defer r.mu.Unlock()
 	id := c.providerID + "/" + c.keyID
 	delete(r.cooldowns, id)
+	delete(r.quotaHot, id)
 	delete(r.fails, id)
 	delete(r.breaker, id)
 }
@@ -479,31 +515,34 @@ func (r *router) breakerCount() int {
 }
 
 // retryAfter returns how long until the soonest cooling key rejoins the
-// rotation, rounded up to whole seconds (minimum 1). It returns 0 when
-// nothing is cooling, so callers only set Retry-After on a genuine
-// all-keys-cooling 429.
-func (r *router) retryAfter() time.Duration {
+// rotation, rounded up to whole seconds (minimum 1), plus the failure
+// class of that soonest key (quota or not) so callers can word the client
+// message accordingly. It returns 0 when nothing is cooling, so callers
+// only set Retry-After on a genuine all-keys-cooling 429.
+func (r *router) retryAfter() (time.Duration, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
 	var min time.Duration
-	for _, until := range r.cooldowns {
+	quota := false
+	for id, until := range r.cooldowns {
 		d := until.Sub(now)
 		if d <= 0 {
 			continue
 		}
 		if min == 0 || d < min {
 			min = d
+			quota = r.quotaHot[id]
 		}
 	}
 	if min == 0 {
-		return 0
+		return 0, false
 	}
 	secs := int64(math.Ceil(min.Seconds()))
 	if secs < 1 {
 		secs = 1
 	}
-	return time.Duration(secs) * time.Second
+	return time.Duration(secs) * time.Second, quota
 }
 
 // coolingCount reports how many keys are currently cooling down (for

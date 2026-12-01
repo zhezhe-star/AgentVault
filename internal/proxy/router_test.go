@@ -237,7 +237,10 @@ func TestFailShortCooldownGrading(t *testing.T) {
 	if _, ok := r.pick("model"); ok {
 		t.Fatal("cooling key was picked")
 	}
-	ra := r.retryAfter()
+	ra, quota := r.retryAfter()
+	if quota {
+		t.Fatal("short-cooldown failure reported as quota-class")
+	}
 	if ra <= 0 || ra > DefaultShortCooldown {
 		t.Fatalf("retryAfter = %v, want (0, %v] (ceil to seconds)", ra, DefaultShortCooldown)
 	}
@@ -248,14 +251,14 @@ func TestFailShortCooldownGrading(t *testing.T) {
 	if r.breakerCount() != 1 {
 		t.Fatalf("breaker count = %d, want 1 after %d short failures", r.breakerCount(), BreakerThreshold)
 	}
-	if r.retryAfter() > r.breakerOpen {
-		t.Fatalf("retryAfter %v exceeds breaker window %v", r.retryAfter(), r.breakerOpen)
+	if ra2, _ := r.retryAfter(); ra2 > r.breakerOpen {
+		t.Fatalf("retryAfter %v exceeds breaker window %v", ra2, r.breakerOpen)
 	}
 
 	// retryAfter is 0 when nothing is cooling.
 	r2 := newRouter(store, time.Minute)
-	if got := r2.retryAfter(); got != 0 {
-		t.Fatalf("retryAfter with empty state = %v, want 0", got)
+	if got, quota := r2.retryAfter(); got != 0 || quota {
+		t.Fatalf("retryAfter with empty state = (%v, %v), want (0, false)", got, quota)
 	}
 }
 

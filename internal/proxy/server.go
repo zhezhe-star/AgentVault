@@ -689,7 +689,8 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, wireFlavor wire
 				// Every key is cooling down: this is "temporarily
 				// unavailable", not "model missing" — 429 so clients
 				// retry, and record it so throttling is visible.
-				writeCooldown429(w, req.Model, s.router.retryAfter())
+				ra, quota := s.router.retryAfter()
+				writeCooldown429(w, req.Model, ra, quota)
 				s.recordUsageCtx(r.Context(), usage.Record{
 					Model:    req.Model,
 					Protocol: protocol, Status: http.StatusTooManyRequests,
@@ -803,6 +804,21 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, wireFlavor wire
 				lastStatus, lastBody = resp.StatusCode, respBody
 				lastRoute = route
 				s.failUpstream(route, resp, respBody)
+				if resp.StatusCode == http.StatusTooManyRequests {
+					// Persist a truncated upstream 429 body so quota-vs-
+					// concurrency classification can be calibrated against
+					// real provider payloads. Diagnostic only: never relayed
+					// to the client (the relay path answers with the same
+					// body, but only after every candidate failed — see the
+					// exhausted branch, where the client already saw the raw
+					// upstream answer before this change too).
+					s.recordUsageCtx(r.Context(), usage.Record{
+						ProviderID: route.providerID, KeyID: route.keyID, Model: req.Model,
+						Protocol: protocol, Status: http.StatusTooManyRequests,
+						LatencyMS:    time.Since(start).Milliseconds(),
+						UpstreamBody: usage.TruncateBody(respBody),
+					})
+				}
 				s.keys.invalidate(route.providerID, route.keyID)
 				return true
 			}
@@ -974,59 +990,88 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 }
 
 // quotaMarkers are body substrings that indicate a 429 is about quota /
-// balance exhaustion rather than momentary concurrency throttling. Quota
-// failures do not clear up in seconds, so they take the long cooldown.
+// threshold / balance exhaustion (account-level, recharge in minutes to
+// hours) rather than momentary concurrency throttling. In addition to
+// generic wording, the numeric entries cover known Zhipu (GLM) rate-limit
+// error codes.
+//
+// TODO(calibration): these defaults are provisional. Real upstream 429
+// bodies are now persisted in usage_records.upstream_body — after the next
+// incident, compare the recorded codes against this list and adjust (see
+// docs/rate-limit-429.md).
 var quotaMarkers = []string{
-	"quota", "insufficient", "balance", "arrears", "欠费", "余额", "额度",
+	"quota", "threshold", "insufficient", "balance", "arrears",
+	"1302", "1305", // common Zhipu throttle/quota codes — 待实测校准
+	"欠费", "余额", "额度",
 }
 
-// rateLimitCooldown classifies an upstream 429 and returns the cooldown to
-// apply. It honors the upstream's own Retry-After (delta-seconds or
-// HTTP-date) when present; otherwise a body that looks quota-related gets
-// the default (long) cooldown — signaled by returning 0 — and everything
-// else is treated as short-lived concurrency throttling.
-func rateLimitCooldown(resp *http.Response, body []byte) time.Duration {
+// classifyRateLimit classifies an upstream 429. quota=true means
+// account-level quota/threshold exhaustion; cooldown is the Retry-After
+// value when the upstream supplied one (delta-seconds or HTTP-date), else
+// 0 ("use the class default": DefaultQuotaCooldown for quota,
+// DefaultShortCooldown for concurrency).
+func classifyRateLimit(resp *http.Response, body []byte) (quota bool, cooldown time.Duration) {
 	if ra := resp.Header.Get("Retry-After"); ra != "" {
 		if secs, err := strconv.Atoi(strings.TrimSpace(ra)); err == nil && secs >= 0 {
-			return time.Duration(secs) * time.Second
-		}
-		if t, err := http.ParseTime(ra); err == nil {
+			cooldown = time.Duration(secs) * time.Second
+		} else if t, err := http.ParseTime(ra); err == nil {
 			if d := time.Until(t); d > 0 {
-				return d
+				cooldown = d
 			}
 		}
 	}
 	lower := strings.ToLower(string(body))
 	for _, m := range quotaMarkers {
 		if strings.Contains(lower, m) {
-			return 0
+			return true, cooldown
 		}
 	}
-	return DefaultShortCooldown
+	return false, cooldown
 }
 
 // failUpstream cools the route down according to the upstream failure:
-// 429s are classified by rateLimitCooldown, everything else (5xx, network
-// errors) takes the default long cooldown.
+// 429s are split into quota-class (long sit-out, no breaker accounting —
+// switching keys/models cannot help an account-level window) and
+// concurrency-class (short cooldown, counts toward the breaker as before);
+// everything else (5xx, network errors, 401/403) takes the default long
+// cooldown unchanged.
 func (s *Server) failUpstream(route candidate, resp *http.Response, body []byte) {
 	if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
-		if d := rateLimitCooldown(resp, body); d > 0 {
-			s.router.fail(route, withCooldown(d))
+		quota, ra := classifyRateLimit(resp, body)
+		if quota {
+			opts := []failOption{withQuota()}
+			if ra > 0 {
+				opts = append(opts, withCooldown(ra))
+			}
+			s.router.fail(route, opts...)
 			return
 		}
+		if ra > 0 {
+			s.router.fail(route, withCooldown(ra))
+			return
+		}
+		s.router.fail(route, withCooldown(DefaultShortCooldown))
+		return
 	}
 	s.router.fail(route)
 }
 
 // writeCooldown429 answers a request whose every candidate key is cooling
 // down: 429 (not 404 — the model exists, it is momentarily unavailable)
-// with a Retry-After naming the soonest expected recovery.
-func writeCooldown429(w http.ResponseWriter, model string, retryAfter time.Duration) {
+// with a Retry-After naming the soonest expected recovery. The message
+// names the failure class so clients can tell a seconds-long concurrency
+// throttle from an account-level quota window that needs minutes.
+func writeCooldown429(w http.ResponseWriter, model string, retryAfter time.Duration, quota bool) {
 	if retryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
 	}
+	if quota {
+		writeError(w, http.StatusTooManyRequests,
+			fmt.Sprintf("model %s: 账号额度窗口打满，预计 %d 分钟后恢复", model, int(math.Ceil(retryAfter.Minutes()))))
+		return
+	}
 	writeError(w, http.StatusTooManyRequests,
-		"all keys serving model "+model+" are cooling down (rate limited upstream); retry later")
+		fmt.Sprintf("model %s: 并发限流，请稍后重试", model))
 }
 
 // writeQueued429 answers a request that sat out the full queue budget with
