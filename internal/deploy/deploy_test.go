@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -52,7 +53,7 @@ func newHarness(t *testing.T, oldPID int, oldAlive, oldListening bool) *fakeHarn
 		ReadPID:       func() int { return oldPID },
 		Alive:         func(pid int) bool { return h.alive[pid] },
 		Signal: func(pid int, sig syscall.Signal) error {
-			h.events = append(h.events, "signal:"+itoa(pid)+":"+sig.String())
+			h.events = append(h.events, "signal:"+strconv.Itoa(pid)+":"+sig.String())
 			switch sig {
 			case syscall.SIGKILL:
 				h.alive[pid] = false
@@ -89,28 +90,6 @@ func newHarness(t *testing.T, oldPID int, oldAlive, oldListening bool) *fakeHarn
 		PortFree:   func() bool { return true },
 	}
 	return h
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var b [20]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		b[i] = '-'
-	}
-	return string(b[i:])
 }
 
 func has(list []string, s string) bool {

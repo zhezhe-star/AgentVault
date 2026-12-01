@@ -56,11 +56,17 @@ type Options struct {
 // verifiably listening or every fallback is exhausted.
 func Run(o Options) error {
 	o.fillDefaults()
+	stage := func(name string) {
+		if os.Getenv("AGENTVAULT_DEPLOY_DEBUG") != "" {
+			fmt.Fprintf(os.Stderr, "[deploy %s] %s\n", time.Now().Format("15:04:05.000"), name)
+		}
+	}
 	if o.Bin == "" {
 		return fmt.Errorf("deploy: no binary given")
 	}
 
 	old := o.ReadPID()
+	stage("read old pid=" + itoa(old))
 	if old <= 0 || !o.Alive(old) {
 		// Nothing to protect: plain start, still probed before success.
 		pid, err := o.StartNew(false)
@@ -79,20 +85,28 @@ func Run(o Options) error {
 
 	// Hot handoff: bind the replacement beside the live instance. Failure
 	// here must never touch the old process.
+	stage("handoff start")
 	pid, err := o.StartNew(true)
+	stage("handoff started pid=" + itoa(pid) + " err=" + errStr(err))
 	if err != nil {
 		return fmt.Errorf("deploy: handoff start failed (old pid %d untouched): %w", old, err)
 	}
+	stage("probing handoff listen pid=" + itoa(pid))
 	if awaitPIDListens(o, pid) {
+		stage("handoff ok, draining old")
 		return drainOld(o, old)
 	}
+	stage("handoff never listened, fallback")
 
 	// The replacement never bound — expected exactly once, upgrading from a
 	// binary whose listener lacks SO_REUSEPORT. Fall back to stop→start.
 	o.Signal(pid, syscall.SIGKILL)
 	o.Signal(old, syscall.SIGTERM)
+	stage("fallback: awaiting port free")
 	awaitPortFree(o)
+	stage("port free")
 	pid, err = o.StartNew(false)
+	stage("fallback started pid=" + itoa(pid) + " err=" + errStr(err))
 	if err != nil {
 		// The old instance is already down at this point, so a failed
 		// fallback start must bring the previous binary back up.
@@ -170,6 +184,15 @@ func rollback(o Options) error {
 	return fmt.Errorf("rollback start did not reach listening state")
 }
 
+func itoa(n int) string { return strconv.Itoa(n) }
+
+func errStr(err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	return "nil"
+}
+
 func (o *Options) fillDefaults() {
 	if o.ProbeInterval <= 0 {
 		o.ProbeInterval = DefaultProbeInterval
@@ -243,10 +266,11 @@ func signalPID(pid int, sig syscall.Signal) error {
 	return p.Signal(sig)
 }
 
-// lsofListens runs the shared lsof probe; ok=true means at least one LISTEN
-// socket matched the filter.
-func lsofListens(filter []string) bool {
-	args := append([]string{"-iTCP", "-sTCP:LISTEN", "-P", "-n"}, filter...)
+// lsofListens runs an lsof probe; ok=true means at least one LISTEN socket
+// matched. The -i selectors are OR'd by lsof, so each query passes exactly
+// one -i argument — a bare -iTCP would widen the match to every TCP socket
+// on the machine and silently invert the port-free check.
+func lsofListens(args ...string) bool {
 	out, err := exec.Command("lsof", args...).Output()
 	if err != nil {
 		// lsof exits 1 when nothing matches — that is a valid "no".
@@ -258,10 +282,13 @@ func lsofListens(filter []string) bool {
 }
 
 func pidListensOnPort(pid, port int) bool {
-	return lsofListens([]string{"-a", "-p", strconv.Itoa(pid), "-iTCP:" + strconv.Itoa(port)})
+	return lsofListens("-a", "-p", strconv.Itoa(pid),
+		"-iTCP:"+strconv.Itoa(port), "-sTCP:LISTEN", "-P", "-n")
 }
 
-func portFree(port int) bool { return !lsofListens([]string{"-iTCP:" + strconv.Itoa(port)}) }
+func portFree(port int) bool {
+	return !lsofListens("-iTCP:"+strconv.Itoa(port), "-sTCP:LISTEN", "-P", "-n")
+}
 
 // startDaemon launches bin as a detached proxy on addr. The serve parent
 // writes the pid file before exiting, which is how callers learn the new pid.
