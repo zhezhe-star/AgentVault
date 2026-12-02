@@ -26,28 +26,21 @@ lint: fmt vet test
 run: build
 	./bin/agentvault --help
 
-# Production upgrade — main branch only. Builds and replaces the live proxy
-# on PROD_PORT using this checkout's binary. Stops via the CLI (pid file),
-# then refuses to proceed unless the port is verifiably free, and only
-# reports success once the new instance is verifiably listening.
+# Production upgrade — main branch only. Build is a prerequisite, so a
+# failed build aborts before the running proxy is ever touched. The CLI
+# deploy command (internal/deploy) starts the replacement beside the live
+# instance over SO_REUSEPORT, probes readiness (200ms interval, 10s cap),
+# then drains the old process; if the handoff bind fails (first upgrade
+# from a pre-REUSEPORT binary) it falls back to stop→start, and every
+# failure path restores the previous binary from bin/agentvault.prev.
 deploy: build
 	@if [ "$(BRANCH)" != "main" ]; then \
 		echo "==> 拒绝部署:生产升级只允许在 main 分支(当前: $(BRANCH));开发分支请用 make serve-dev (端口 $(DEV_PORT))" >&2; \
 		exit 1; \
 	fi
-	@./bin/agentvault stop 2>/dev/null || true
-	@ok=0; for i in 1 2 3 4 5 6 7 8 9 10; do \
-		if ! lsof -iTCP:$(PROD_PORT) -sTCP:LISTEN >/dev/null 2>&1; then ok=1; break; fi; \
-		sleep 0.5; done; \
-	if [ "$$ok" != "1" ]; then \
-		echo "==> 端口 $(PROD_PORT) 仍被占用且无 pid 记录,请手动处理: lsof -iTCP:$(PROD_PORT) -sTCP:LISTEN" >&2; \
-		exit 1; \
-	fi
-	@./bin/agentvault serve --addr 127.0.0.1:$(PROD_PORT) --daemon
-	@ok=0; for i in 1 2 3 4 5 6 7 8 9 10; do \
-		if lsof -iTCP:$(PROD_PORT) -sTCP:LISTEN >/dev/null 2>&1; then ok=1; break; fi; \
-		sleep 0.5; done; \
-	if [ "$$ok" != "1" ]; then echo "==> proxy 未能监听 $(PROD_PORT),启动失败" >&2; exit 1; fi
+	@if [ ! -f bin/agentvault.prev ]; then cp bin/agentvault bin/agentvault.prev; fi
+	@./bin/agentvault deploy --addr 127.0.0.1:$(PROD_PORT) --prev-bin bin/agentvault.prev
+	@cp bin/agentvault bin/agentvault.prev
 	@./bin/agentvault status
 
 # Dev instance — test port with an isolated data dir (own pid file and DB
