@@ -25,7 +25,11 @@ make fallback-install     # 构建 + 加载 LaunchAgent + healthz 自检
 make fallback-uninstall
 ```
 
-不装时也可以手动跑:`go build -o bin/agentvault-fallback ./fallback && ./bin/agentvault-fallback`。
+不装时也可以手动跑(fallback 是独立 module,要在 fallback 目录内构建):
+
+```sh
+cd fallback && go build -o ../bin/agentvault-fallback . && ../bin/agentvault-fallback
+```
 
 ## 出事时怎么切(不替 owner 改,以下是步骤)
 

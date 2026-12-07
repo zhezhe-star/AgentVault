@@ -14,7 +14,9 @@ import (
 
 // maxBodyBytes caps request bodies. Streaming requests still carry a JSON
 // skeleton well under this; anything bigger is refused without buffering.
-const maxBodyBytes = 10 << 20
+// 32MB, matching the main proxy's cap: the fallback must not reject
+// requests the primary route accepts.
+const maxBodyBytes = 32 << 20
 
 // deepseekModelPrefix marks model names that pass through untouched.
 const deepseekModelPrefix = "deepseek"

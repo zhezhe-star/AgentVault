@@ -13,7 +13,8 @@ LABEL="com.agentvault.fallback"
 PLIST_DST="$HOME/Library/LaunchAgents/${LABEL}.plist"
 
 echo "==> building fallback proxy"
-go build -o "$DEST/bin/agentvault-fallback" "$REPO/fallback"
+# fallback is its own Go module: build from inside its directory.
+(cd "$REPO/fallback" && go build -o "$DEST/bin/agentvault-fallback" .)
 
 mkdir -p "$DEST"
 sed "s|/Users/zhezhu/|$HOME/|g" "$REPO/fallback/launchd/${LABEL}.plist" > "$PLIST_DST"

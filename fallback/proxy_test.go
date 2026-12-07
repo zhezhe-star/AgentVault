@@ -284,6 +284,11 @@ func TestRedirectNotFollowed(t *testing.T) {
 }
 
 func TestBodyTooLarge(t *testing.T) {
+	// The cap must match the main proxy's: never reject what the primary
+	// route accepts.
+	if maxBodyBytes != 32<<20 {
+		t.Fatalf("maxBodyBytes = %d, want 32MB", maxBodyBytes)
+	}
 	ts, _ := newTestProxy(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
 	big := `{"model":"auto","pad":"` + strings.Repeat("a", maxBodyBytes+1) + `"}`
 	resp := post(t, ts.URL, "/v1/messages", big, nil)

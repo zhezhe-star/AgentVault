@@ -66,8 +66,11 @@ stop-dev:
 
 .PHONY: fallback-build fallback-test fallback-install fallback-uninstall
 
+# fallback is its own Go module: it cannot be built from the root module's
+# package path (github.com/zhezhe-star/AgentVault/fallback), so build from
+# inside the module directory.
 fallback-build:
-	go build -o bin/agentvault-fallback ./fallback
+	cd fallback && go build -o ../bin/agentvault-fallback .
 
 fallback-test:
 	cd fallback && go vet ./... && go test ./...
