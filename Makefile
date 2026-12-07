@@ -57,3 +57,26 @@ serve-dev: build
 stop-dev:
 	@kill $$(cat $(DEV_HOME)/proxy.pid) 2>/dev/null || true
 	@rm -f $(DEV_HOME)/proxy.pid
+
+# --- Fallback proxy (isolated module) -----------------------------------
+# The DeepSeek fallback lives in fallback/ as its own Go module with its
+# own binary, launchd label (com.agentvault.fallback) and data dir. These
+# targets never touch the main proxy: no shared pid file, no shared port,
+# no shared deploy path.
+
+.PHONY: fallback-build fallback-test fallback-install fallback-uninstall
+
+# fallback is its own Go module: it cannot be built from the root module's
+# package path (github.com/zhezhe-star/AgentVault/fallback), so build from
+# inside the module directory.
+fallback-build:
+	cd fallback && go build -o ../bin/agentvault-fallback .
+
+fallback-test:
+	cd fallback && go vet ./... && go test ./...
+
+fallback-install: fallback-build
+	./fallback/install.sh
+
+fallback-uninstall:
+	./fallback/uninstall.sh
