@@ -43,6 +43,46 @@ agentvault provider add-model bigmodel glm-5.3-flash --key-id primary
 
 ### 3. 启动代理（仅绑定 127.0.0.1）
 
+生产重启（包括服务已停止、pid 文件残留的情况）一律走 `make deploy`，不要手工执行 `serve --daemon`。先在 main 主 checkout 复核分支，再部署：
+
+```bash
+cd AgentVault               # main 主 checkout
+git branch --show-current   # 必须是 main
+make deploy
+```
+
+`make deploy` 的实际顺序（Makefile 已固化，PR #14 起为无损热切换）：
+
+1. `go build -o bin/agentvault ./cmd/agentvault` 重新构建（构建失败在触碰线上 proxy 之前就中止）；
+2. 分支守卫：非 main 主 checkout 直接拒绝并退出；
+3. 若 `bin/agentvault.prev` 不存在，先把当前二进制备份为回滚版本；
+4. `agentvault deploy --addr 127.0.0.1:8787 --prev-bin bin/agentvault.prev` 执行升级：新实例经 `SO_REUSEPORT` 与旧实例并行绑定 `:8787`，每 200ms 探活（上限 10s），确认新实例 listening 后才向旧实例发信号排空；若并行绑定失败（例如从旧版无 REUSEPORT 的二进制首次升级），回退到 stop→start；
+5. 任一失败路径都会用 `bin/agentvault.prev` 回滚到上一版本，绝不把线上留在不可用状态；
+6. 用当前二进制刷新 `bin/agentvault.prev`，最后打印 `agentvault status`。
+
+启动后独立复核（daemon 会脱离启动会话，跨命令复核才算真正就绪）：
+
+```bash
+agentvault status                                                        # running=true，pid 与 deploy 输出一致
+lsof -nP -iTCP:8787 -sTCP:LISTEN                                         # 仅监听回环地址
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8787/             # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8787/v1/models    # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8787/admin/routing # 200
+```
+
+排障（PR #14 起）：`agentvault deploy` 对「pid 文件里的进程已不存在」会直接走全新启动，不再因 stale pid 卡住。遇到疑似「断掉」先按下面顺序判断，多数情况服务其实还在：
+
+```bash
+agentvault status                            # running=true 即进程健在
+lsof -nP -iTCP:8787 -sTCP:LISTEN              # 有输出即仍在监听
+curl -sS -m 5 http://127.0.0.1:8787/healthz   # 探活
+curl -sS -m 5 -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8787/  # 200 即正常
+```
+
+如果 `status` 显示 stopped 且端口无监听，再执行 `make deploy` 拉起。注意：项目**没有配置 launchd 守护**，进程退出后不会自动重启；另外上游 429/502（智谱侧限流或超时）会在 `usage_records` 里留痕，客户端断连也可能是被限流而非 proxy 挂掉——用 `agentvault usage --json --limit 20` 看最近请求状态再判断。
+
+一次性前台调试可直接用 CLI（不用于生产重启）：
+
 ```bash
 agentvault serve --daemon   # 127.0.0.1:8787
 agentvault status           # pid / 冷却 key / 熔断 key / provider 计数
@@ -50,9 +90,26 @@ agentvault status           # pid / 冷却 key / 熔断 key / provider 计数
 
 **本地构建与部署纪律**（Makefile 已固化）：
 
-- `make deploy` —— 生产升级，**只允许在 main 主 checkout 执行**（非 main 分支会被拒绝并退出）。构建 → 替换 ：8787 的存活 proxy → 打印 status。
+- `make deploy` —— 生产升级，**只允许在 main 主 checkout 执行**（非 main 分支会被拒绝并退出）。构建 → 替换 `:8787` 的存活 proxy → 打印 status。
 - `make serve-dev` / `make stop-dev` —— 开发分支/worktree 专用：测试端口 `:8788` + 独立数据目录 `~/.config/agentvault-dev`（首次自动从生产库播种，钥匙链全局共享故无需重录 key），绝不触碰生产实例。
 - 日常验证跑 `make lint`（fmt + vet + test）；不要在开发 worktree 手工对 :8787 执行 `serve --daemon`。
+
+### 3.1 崩溃自愈（macOS launchd 守护）
+
+`~/Library/LaunchAgents/com.agentvault.watchdog.plist` 每 30 秒跑一次 `scripts/watchdog.sh`：只探 `/healthz`，健康则零动作；确认 proxy 真挂了（pid 不存活）才清掉 stale pid 并用 `serve --daemon` 拉起，日志写入 `~/.config/agentvault/watchdog.log`。
+
+之所以不直接让 launchd 用 KeepAlive 托管 server 进程：`make deploy` 的热切换会在旧实例仍监听时启动新实例（SO_REUSEPORT），再由 deploy 自己回收旧 pid；被 launchd 接管的进程会在 deploy 期间被复活并争抢端口。守护脚本避开这个窗口，只在真正 down 时介入。
+
+维护命令：
+
+```bash
+launchctl print gui/$(id -u)/com.agentvault.watchdog   # 查看状态
+launchctl bootout gui/$(id -u)/com.agentvault.watchdog # 暂停守护
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.agentvault.watchdog.plist  # 恢复
+tail -f ~/.config/agentvault/watchdog.log             # 观察拉起记录
+```
+
+用户级 LaunchAgent（非 LaunchDaemon）是必须的：keys 存在 macOS Keychain，只有登录用户会话能访问。
 
 ### 4. 接入客户端（OpenAI 或 Anthropic 协议均可）
 

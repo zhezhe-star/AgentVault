@@ -277,3 +277,31 @@
 - Dev 冒烟（:8788，--quota-poll=false，沙箱 AGENTVAULT_HOME=/tmp/m6c-smoke + 复用 127.0.0.1:18790 mock 上游）：①显式 test-model → 200 仅 X-Agentvault-Route: mockprov/test-model；②plans set --used-pct 96 灌档，auto-bg → decision_reason "…quota-critical (96% used); overflow candidate suppressed: deepseek unavailable"、off_peak=true（周五 10:55 在 GLM 14-18 窗外）、无 pending（§7 降级正确）；③补 deepseek 假 provider 行后同请求 → 头 "background:pinned-bg/overflow-candidate"、事件文件 1 行 pending_decision_created、CLI auto pending 展示 #1（est 7 tok）、usage overflow=false（本体未溢出，e239）；④/admin/routing auto={background:4,overflow_candidates:1,pending:1}；⑤console/api/pending GET 列表 → POST deny id=1 → CLI pending 空 → 再 filing → auto approve all → 空；⑥lsof 复核进程仅 127.0.0.1:8788 LISTEN 零对外连接。:8787 生产（pid 14169）未触碰、未 make deploy。
 - 冒烟清理：假 key mockprov/k1、deepseek/ds1 已 security delete-generic-password（find 复核均 not found）；沙箱 /tmp/m6c-smoke 已删。排障备注：memory secret 后端不跨 daemon re-exec 进程，冒烟须用钥匙串（AGENTVAULT_HOME 沙箱 + 真 HOME，勿覆盖 HOME——security -i 挂死旧坑）；add-key 须在 add-model 之前（add-model 自动建 key 行致 UNIQUE 冲突）。
 - PR：待本条提交推送后建 PR #11（标题注明 M6-C），不合并不部署。
+
+## [2026-12-02T01:12:00+08:00] evidence: 生产代理从停止状态恢复（make deploy）
+- 发现：服务已停，`~/.config/agentvault/proxy.pid` 残留 pid 45766（`status` 显示 running=false），8787/8788 均无 LISTEN，无 launchd 守护；代码侧 git 工作区干净、HEAD=origin/main（合并 PR #13），DB WAL 最后写入 12-01 22:34。
+- 启动流程（用户确认后，在 main 主 checkout）：复核分支 → `make deploy`（build → stop 残留 pid → 轮询确认 :8787 空闲 → `serve --addr 127.0.0.1:8787 --daemon` → 轮询确认监听 → status）→ 新 pid 95154。
+- 验证：跨 Bash 命令 `agentvault status` 仍 running=true；lsof 显示 agentvault 95154 仅 `127.0.0.1:8787` LISTEN；`/`、`/v1/models`、`/admin/routing` 均 HTTP 200；bigmodel 2 active keys/30 models、deepseek 1 key/1 model，冷却与熔断 key 均 0。
+- 文档：README.md 第 3 节补充生产重启流程（make deploy 七步）与启动后独立复核命令，并修正部署纪律条目的 `:8787` 排版。
+
+## [2026-12-02T10:08:00+08:00] evidence: stale pid 导致 make deploy 失败，清理后恢复
+- 发现：`status` 显示 pid 43365 running=false、8787 无 LISTEN，但 `proxy.pid` 仍残留 43365；`kill -0 43365` 确认进程早已不存在。
+- 故障现象：直接 `make deploy` 失败——`serve --daemon` 报 `proxy already running (pid 43365)`；Makefile 内置的 `agentvault stop` 在进程已不存在时只打印 `proxy not running` 而未清除 stale pid 文件，导致部署卡在自带的安全守卫上。
+- 处理：手动 `./bin/agentvault stop` 清掉 `~/.config/agentvault/proxy.pid` → 重跑 `make deploy` 成功，新 pid 45219。
+- 验证：跨命令 `status` running=true；lsof 显示 agentvault 45219 仅 `127.0.0.1:8787` LISTEN；`/`、`/v1/models`、`/admin/routing` 均 HTTP 200；bigmodel 2 active keys/30 models、deepseek 1 key/1 model，冷却与熔断 key 均 0。
+- 文档：README.md 第 3 节增补 stale pid 排障段（先 `agentvault stop` 清理再 `make deploy`）。
+
+## [2026-12-03T09:56:00+08:00] evidence: 报告「又断掉」——实为服务健康，未重启；修正过时文档
+- 用户反馈应用又断。核查：pid 45219 自 12-02 10:07 起未变、running=true、8787 LISTEN、三个端点 200；真实模型 glm-5.3-flash 短请求转发返回 200；系统日志无 crash/killed 记录；`/admin/routing` 全绿（cooling/breaker 0，deepseek_available=true，周配额余 23%、5h 余 99%）。结论：proxy 未断，无需重启。
+- 使用记录停在 08:10:30，近 24h 有 23 条 429、3 条 502（glm-5.4 大上下文 300s+ 超时）；08:04:48 一条 429 后 08:05 即恢复 200。推测客户端侧断连/停 requests 或被上游限流，非 proxy 进程故障。
+- 重要发现：代码 HEAD 已是 PR #14（76b67c9，zero-downtime deploy），`bin/agentvault` 10:07 构建已含 `handoff ok, draining old`/rollback 特性，`Makefile` 也已改为 `agentvault deploy`。但 12-02 写的 README 第 3 节仍描述旧版 stop→start 七步与 stale pid 手动清理排障——已过时且不准确。
+- 文档修正：README 第 3 节 `make deploy` 步骤改为 PR #14 无损热切换（SO_REUSEPORT 并行绑定→探活→排空旧进程→失败回滚 prev-bin）；排障段改为「先判定是否真断」的探活命令序列，并说明无 launchd 守护、429/502 需查 usage_records。
+- 未对运行中的生产实例做任何重启/停止操作。
+
+## [2026-12-03T10:02:00+08:00] evidence: 新增 launchd 崩溃自愈守护（用户授权）
+- 用户同意加守护服务。方案：用户级 LaunchAgent `~/Library/LaunchAgents/com.agentvault.watchdog.plist`（RunAtLoad + StartInterval=30），执行 `scripts/watchdog.sh` 只探 `/healthz`；健康零动作，确认 pid 不存活才清 stale pid 并 `serve --daemon` 拉起，日志 `~/.config/agentvault/watchdog.log`。
+- 设计取舍：不用 KeepAlive 直接托管 server——`make deploy` 热切换会在旧实例仍监听时起新实例并被 deploy 回收旧 pid，被 launchd 接管的进程会在 deploy 期间复活争抢端口；守护脚本只在真 down 时介入，避开该窗口。用户级 Agent（非 Daemon）必须为访问 Keychain 中的 key。
+- 加载：`plutil -lint` OK → `launchctl bootstrap gui/$(id -u)` 成功，run interval=30s。健康路径实跑无日志污染。
+- 故障演练：`agentvault stop` 停掉 pid 45219 → 下一轮守护约 24s 后自动拉起新 pid 15667，healthz=200，真实 glm-5.3-flash 请求 200。验证成功。
+- 文档：README 新增 3.1 节（守护机制、维护命令、用户级 Agent 原因）；run-log 本条。守护脚本与 plist 为新增文件，连同 README/run-log 均未提交。
+
