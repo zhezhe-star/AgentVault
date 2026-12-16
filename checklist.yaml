@@ -483,3 +483,54 @@ tasks:
       {bg:4,candidates:1,pending:1}/console deny+approve all），lsof 仅
       127.0.0.1:8788 LISTEN 零外联，:8787（pid 14169）未触碰、未 make deploy；
       假 key 已 security delete-generic-password（复核无残留）、沙箱已删
+
+  # ── M6-9: 两周校准复盘 + 修复 PR（item 29；复盘 2026-12-15，修复 2026-12-16）──
+  - id: M6-9-1
+    milestone: M6-9
+    title: 两周真实流量校准复盘（run-log 记录数据）
+    status: complete
+    acceptance: >
+      11-28→12-14 全量 usage + pending_decision + events 复盘落 run-log；结论覆盖判档/亲和/
+      溢出管控/错峰/配额轨迹是否调参；发现项给出处置建议；条目随修复 PR 落库
+    evidence: >
+      run-log 2026-12-15T00:25 review 条目（按主 checkout 原文落库，commit 9d10766）：
+      路由规则不调参；发现 [1m] 重绑 ping-pong、watchdog 救援丢参、proxy.pid 缺失、
+      pending #2 待 owner
+  - id: M6-9-2
+    milestone: M6-9
+    title: 修复 [1m] 重绑 ping-pong（长上下文重判压过亲和，重判后写回亲和）
+    status: complete
+    acceptance: >
+      回归测试复现：同一 oversized 会话第 2+ 次请求不再 /rebind、cache_rebind_cost=0；
+      首次溢出恰好一次计价 rebind 且亲和写回 [1m]；routine 绑 flash 溢出也迁 [1m]；
+      bg 不迁；上下文回落保持 [1m] 绑定（安全默认）；保持绑定模型不再误记 rebind；
+      全仓测试绿
+    evidence: >
+      run-log 2026-12-16T10:36 evidence 条目：internal/auto
+      TestDecideLongContextOutranksAffinity + TestDecideSticky、internal/proxy
+      TestLongContextRebindWritesBackAffinity + TestLongContextOverrideBeatsFlashBinding，
+      旧 Decide 下全红、修复后全绿（commit e82224f）
+  - id: M6-9-3
+    milestone: M6-9
+    title: pid 文件所有权 + status/deploy 对丢失记录的恢复 + 启动参数单一来源（watchdog 救援带全参）
+    status: complete
+    acceptance: >
+      daemon 启动后 pid 文件存在且 status 判定正确；同数据目录临时 serve 不覆盖不删除在线
+      记录；stale pid 直接替换；pid 文件丢失时 status 认领在线监听并补写、deploy 认领
+      未记录监听并在新实例 listening 后排空；scripts/watchdog.sh + serve.args 入库，
+      deploy 与 watchdog 救援参数同源（Go/bash parity 测试）；测试夹具不对真实端口 lsof
+    evidence: >
+      run-log 2026-12-16T10:36 evidence 条目：cmd/agentvault serve_test 7 组 +
+      internal/deploy 认领 4 组 + LoadServeArgs/ServeAddr/BashParity + MakefileDeployOrder；
+      :18787/:18788 沙箱冒烟 A–F 六段全过（commit d46bb78）
+  - id: M6-9-4
+    milestone: M6-9
+    title: 12-03 已部署 watchdog 工作与 12-15 复盘条目落库 + 验证与 PR（lint/test 全绿、CI 绿、不合并不部署）
+    status: complete
+    acceptance: >
+      scripts/watchdog.sh、plist 副本、README §3/§3.1、run-log 12-02/12-03/12-15 条目按主
+      checkout 工作区原文入库并分两笔提交；make lint 与 go test ./... 全绿；PR 开出、CI 绿；
+      不合并、不 make deploy；PR 描述列改动/根因/验证
+    evidence: >
+      run-log 2026-12-16T10:36 evidence 条目：落库 commit a8ba04d / 9d10766；make lint
+      11 包绿、-race 绿；handover 测试去抖 commit 79742df；PR 见 2026-12-16T11:05 条目
