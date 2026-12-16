@@ -445,11 +445,11 @@ func removePidIf(cfg app.Config, pid int) {
 // adoptLiveProxy is the status fallback for a missing or stale pid file:
 // before reporting the proxy down, ask the port. A healthy /healthz means
 // the record was lost, not the process (12-15: proxy.pid gone while the
-// proxy had been serving since 12-03). It returns the pid of the single
-// proxy-looking listener on addr and restores the record so stop/deploy see
-// the proxy again; 0 when nothing answers or several listeners share the
-// port (then the caller reports them and leaves the file alone — `make
-// deploy` is what retires extras).
+// proxy had been serving since 12-03). It returns the pid of the proxy
+// listener on addr and restores the record so stop/deploy see the proxy
+// again. 0 when nothing answers or no proxy listener can be identified
+// (said so). Several listeners are reported and the first returned, but the
+// file is left alone: `make deploy` is what retires the extras.
 func adoptLiveProxy(cfg app.Config, addr string) int {
 	client := &http.Client{Timeout: 2 * time.Second}
 	resp, err := client.Get("http://" + addr + "/healthz")
@@ -470,6 +470,7 @@ func adoptLiveProxy(cfg app.Config, addr string) int {
 	}
 	pids := deploy.ProxyListenerPIDs(port)
 	if len(pids) == 0 {
+		fmt.Printf("note: %s answers /healthz but no proxy listener was identified on the port (lsof unavailable, or the binary is not named agentvault); record its pid manually\n", addr)
 		return 0
 	}
 	if len(pids) > 1 {
