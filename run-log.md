@@ -327,3 +327,9 @@
 - 沙箱冒烟（:18787/:18788，一次性 AGENTVAULT_HOME=/tmp/m69-smoke，memory 后端，`--quota-poll=false`，零外联）：A `serve --daemon` pid 文件=daemon pid、status running=true、ps 命令行含全套参数；B 删 pid 文件 → status 打印 `adopted live listener pid N`、running=true、pid 文件补回=N；C 同数据目录另起端口的前台 serve 退出后 pid 文件仍=N、daemon 健康；D 再删 pid 文件 → `deploy --serve-args` 调试日志 `read old pid=0 → unrecorded listeners=[N] → handoff started → handoff ok, draining old`，新 pid 写回、旧 N 已排空；E `stop` 后跑 watchdog（AGENTVAULT_BIN/AGENTVAULT_SERVE_ARGS/AGENTVAULT_HOME 覆盖）→ 拉起的进程命令行含 --quota-poll/--affinity-ttl/--events-path/--offpeak-concurrency-factor，watchdog.log 记录实际参数；F 18787/18788 无残留监听、沙箱已删。
 - 验证：`make lint`（gofmt/vet/go test ./...）全绿 11 包；`go test -race ./...` 绿；proxy+auto `-count=2` 绿；负载下 handover 测试 40/40。
 - 红线复核：生产 :8787（pid 69142，12-03 16:59 起）未触碰、未 make deploy、生产 pid 文件状态未变（仍缺失，部署前见 PR 说明）；主 checkout 未写入；无新增第三方依赖；无 DB 迁移；测试与冒烟仅 httptest/回环假上游。
+
+## [2026-12-16T10:44:00+08:00] publish: M6-9 修复 PR #16 开出，CI 绿（不合并不部署）
+- PR：https://github.com/zhezhe-star/AgentVault/pull/16（base main，分支 zhezhe-star/m6-9-fix）。提交序列：a8ba04d 落库 12-03 watchdog 工作（原文）→ 9d10766 落库 12-15 复盘条目（原文）→ e82224f [1m] 修复 → d46bb78 pid/status/deploy + serve.args 单一来源 → 79742df handover 测试去抖 → 8653ae9 README/三件套 → 1d7de9b status 诊断提示 → ffcd420 quota 测试去竞态。
+- CI 首跑红：`TestQuotaPerKeyExhausted` "call 3 status = 200, want 429"。核查 main 最近六次 CI 全红且同一断言（PR #13 12-01 合并起），与本 PR 改动无关——usage 记录在响应流回之后才落库，测试在上一条记录落库前就断言下一次 429。修法：三个 quota 测试在每次被接受的调用后等待记录落库（`awaitRecordedTokens`）再发下一次；配额执行语义不变（ffcd420）。复跑 CI 绿（run 49703778108，test job SUCCESS，52s）。
+- 推送直连：全局 http.proxy=127.0.0.1:7897 停机，`git -c http.proxy= -c https.proxy= push` 可用；gh 走 `HTTPS_PROXY=` 同理。
+- 待协调者：合并批准后从 main 主 checkout `make deploy`。生产 pid 文件仍缺失，deploy 会认领 69142 为旧实例并在新实例 listening 后排空；或先跑一次 `./bin/agentvault status` 让新 status 把 pid 文件补回。

@@ -533,4 +533,4 @@ tasks:
       不合并、不 make deploy；PR 描述列改动/根因/验证
     evidence: >
       run-log 2026-12-16T10:36 evidence 条目：落库 commit a8ba04d / 9d10766；make lint
-      11 包绿、-race 绿；handover 测试去抖 commit 79742df；PR 见 2026-12-16T11:05 条目
+      11 包绿、-race 绿；handover 测试去抖 commit 79742df；PR #16 与 CI 绿见 run-log 2026-12-16T10:44 publish 条目
