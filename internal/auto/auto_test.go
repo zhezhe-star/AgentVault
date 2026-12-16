@@ -122,8 +122,10 @@ func TestExtractFeatures(t *testing.T) {
 }
 
 // TestDecideSticky pins the cache-affinity principle (design §8): a
-// healthy session binding keeps the request on its model; drifting to a
-// different model prices the prefix-cache loss into the decision.
+// healthy session binding keeps the request on its model. Staying put is a
+// sticky decision with no cost — the prefix cache is preserved — even when
+// the table's fresh pick differs; only a real move is priced (see
+// TestDecideLongContextOutranksAffinity).
 func TestDecideSticky(t *testing.T) {
 	targets := DefaultTargets()
 
@@ -137,23 +139,91 @@ func TestDecideSticky(t *testing.T) {
 	}
 
 	// Bound model differs from the fresh pick (deep upgrade): the bound
-	// model wins (跳过重选) but the rebind cost is recorded and auditable.
+	// model wins (跳过重选). Nothing moves, so nothing is lost: no
+	// "/rebind" marker, no cost, and the skipped pick is named for audit.
 	req := Request{Thinking: true, BoundModel: "glm-5.3-flash", ContextChars: 4000}
 	d = Decide(EntrypointDeep, req, nil, targets)
 	if d.TargetModel != "glm-5.3-flash" {
 		t.Fatalf("bound model must win over fresh pick: %+v", d)
 	}
-	if d.CacheRebind != 1000 { // 4000 chars / 4
-		t.Fatalf("cache rebind cost = %d, want 1000", d.CacheRebind)
+	if d.CacheRebind != 0 {
+		t.Fatalf("staying put must not be priced as a rebind: %+v", d)
 	}
-	if !contains(d.MatchedRule, "/rebind") || !contains(d.Reason, "cache rebind") {
-		t.Fatalf("rebind not annotated: %+v", d)
+	if contains(d.MatchedRule, "/rebind") || contains(d.Reason, "cache rebind") {
+		t.Fatalf("staying put must not be annotated as a rebind: %+v", d)
+	}
+	if !contains(d.Reason, "sticky session kept glm-5.3-flash") || !contains(d.Reason, "fresh pick glm-5.4 skipped") {
+		t.Fatalf("skipped fresh pick not audited: %+v", d)
 	}
 
 	// No binding: untouched behavior.
 	d = Decide(EntrypointDeep, Request{Thinking: true}, nil, targets)
 	if d.TargetModel != "glm-5.4" || d.CacheRebind != 0 {
 		t.Fatalf("no binding: %+v", d)
+	}
+}
+
+// TestDecideLongContextOutranksAffinity reproduces the 12-07 ping-pong: a
+// deep session bound to glm-5.4 grows past the long-context threshold. The
+// override must win over the binding (the base alias rejects oversize
+// contexts), be priced as the one real rebind, and — because the proxy
+// writes TargetModel back into the binding — every later request of the
+// session must be sticky on glm-5.4[1m] with no further rebind.
+func TestDecideLongContextOutranksAffinity(t *testing.T) {
+	targets := DefaultTargets()
+	oversized := Request{ContextChars: LongContextTokens*4 + 4000}
+
+	// Request 1: bound to glm-5.4, context just went oversize -> move.
+	d := Decide(EntrypointDeep, Request{BoundModel: "glm-5.4", ContextChars: oversized.ContextChars}, nil, targets)
+	if d.TargetModel != targets.LongContextTarget {
+		t.Fatalf("long-context override must outrank the binding: %+v", d)
+	}
+	if d.CacheRebind != int64(oversized.ContextChars/4) {
+		t.Fatalf("the one real rebind must be priced: %+v", d)
+	}
+	if !contains(d.MatchedRule, "/long-context") || !contains(d.MatchedRule, "/rebind") {
+		t.Fatalf("rebind not annotated: %+v", d)
+	}
+
+	// Request 2+: binding now holds the [1m] variant -> sticky, no cost.
+	for i := 0; i < 3; i++ {
+		d = Decide(EntrypointDeep, Request{BoundModel: targets.LongContextTarget, ContextChars: oversized.ContextChars}, nil, targets)
+		if d.TargetModel != targets.LongContextTarget || d.CacheRebind != 0 {
+			t.Fatalf("request %d must stay on %s without cost: %+v", i+2, targets.LongContextTarget, d)
+		}
+		if contains(d.MatchedRule, "/rebind") || !contains(d.Reason, "sticky session kept "+targets.LongContextTarget) {
+			t.Fatalf("request %d must be sticky, not a rebind: %+v", i+2, d)
+		}
+	}
+
+	// Context later shrinks below the threshold: the session keeps the [1m]
+	// binding (safe default — switching back would drop the cache for
+	// nothing) and is sticky, not a rebind.
+	d = Decide(EntrypointDeep, Request{BoundModel: targets.LongContextTarget, ContextChars: 4000}, nil, targets)
+	if d.TargetModel != targets.LongContextTarget || d.CacheRebind != 0 || contains(d.MatchedRule, "/rebind") {
+		t.Fatalf("shrunk context must keep the [1m] binding stickily: %+v", d)
+	}
+	if !contains(d.Reason, "fresh pick glm-5.4 skipped") {
+		t.Fatalf("declined downgrade not audited: %+v", d)
+	}
+
+	// A routine session bound to glm-5.3-flash that goes oversize moves to
+	// the long-context target too (flash rejects >200k contexts).
+	d = Decide(EntrypointAuto, Request{BoundModel: "glm-5.3-flash", ContextChars: oversized.ContextChars}, nil, targets)
+	if d.TargetModel != targets.LongContextTarget || d.CacheRebind == 0 || !contains(d.MatchedRule, "/rebind") {
+		t.Fatalf("routine oversize must move off flash: %+v", d)
+	}
+
+	// Background never takes the long-context override: its binding wins.
+	d = Decide(EntrypointBG, Request{BoundModel: "glm-5.3-flash", ContextChars: oversized.ContextChars}, nil, targets)
+	if d.TargetModel != "glm-5.3-flash" || d.CacheRebind != 0 || contains(d.MatchedRule, "/long-context") {
+		t.Fatalf("background must not take the long-context override: %+v", d)
+	}
+
+	// Unbound oversize request: routed to the long-context target, no cost.
+	d = Decide(EntrypointDeep, oversized, nil, targets)
+	if d.TargetModel != targets.LongContextTarget || d.CacheRebind != 0 {
+		t.Fatalf("unbound oversize: %+v", d)
 	}
 }
 

@@ -229,23 +229,39 @@ func Decide(entrypoint string, req Request, rules []Rule, targets Targets) Decis
 		d.Reason = "classified by rule " + rule
 	}
 	d.TargetModel = targets.Target(d.Tier, req)
-	if d.Tier != TierBackground && targets.LongContextTokens > 0 && contextTokens(req) >= targets.LongContextTokens {
+	// The long-context override is a capability constraint, not a
+	// preference: the base aliases reject oversize contexts, so it outranks
+	// the cache-affinity binding below (same predicate as Targets.Target).
+	oversized := d.Tier != TierBackground && targets.LongContextTokens > 0 &&
+		targets.LongContextTarget != "" && contextTokens(req) >= targets.LongContextTokens
+	if oversized {
 		d.MatchedRule += "/long-context"
 		d.Reason += "; oversized context routed to " + targets.LongContextTarget
 	}
 	// Cache affinity (design §8): a healthy session binding keeps the
-	// request on its current model — "跳过重选". Staying put preserves the
-	// session's upstream prefix cache; drifting to the table's fresh pick
-	// prices the loss into the decision (能调参解决的不换模型: the bound
-	// model still serves the tier, so we keep it).
-	if req.BoundModel != "" && req.BoundModel != d.TargetModel {
+	// request on its current model — "跳过重选" (能调参解决的不换模型: the
+	// bound model still serves the tier, so the table's fresh pick is
+	// skipped). "/rebind" and CacheRebind are reserved for a decision that
+	// actually moves the session off its bound model — the long-context
+	// override is the only one — because the caller writes TargetModel back
+	// into the binding after the request succeeds: the move happens once per
+	// session, and the session's later requests are sticky on the new model.
+	// Recording a cost while staying put would misreport the whole session as
+	// rebinds on every request (12-07: 53 "/rebind" decisions, 13.5M
+	// estimated tokens, none of which changed the upstream model).
+	switch {
+	case req.BoundModel == "":
+	case req.BoundModel == d.TargetModel:
+		d.Reason += "; sticky session kept " + d.TargetModel
+	case oversized:
 		d.CacheRebind = int64(contextTokens(req))
 		d.MatchedRule += "/rebind"
 		d.Reason += fmt.Sprintf("; cache rebind from %s (est. %d cached tokens lost)",
 			req.BoundModel, d.CacheRebind)
+	default:
+		d.Reason += fmt.Sprintf("; sticky session kept %s (fresh pick %s skipped)",
+			req.BoundModel, d.TargetModel)
 		d.TargetModel = req.BoundModel
-	} else if req.BoundModel == d.TargetModel {
-		d.Reason += "; sticky session kept " + d.TargetModel
 	}
 	return d
 }
