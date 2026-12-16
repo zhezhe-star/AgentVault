@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/zhezhe-star/AgentVault/internal/app"
 	"github.com/zhezhe-star/AgentVault/internal/auto"
+	"github.com/zhezhe-star/AgentVault/internal/deploy"
 	"github.com/zhezhe-star/AgentVault/internal/provider"
 	"github.com/zhezhe-star/AgentVault/internal/proxy"
 	"github.com/zhezhe-star/AgentVault/internal/usage"
@@ -83,7 +85,7 @@ func serveCmd() *cobra.Command {
 			if daemon {
 				return spawnDaemon(cfg, addr, opts, takeover)
 			}
-			return runProxy(cfg, addr, opts)
+			return runProxy(cfg, addr, opts, takeover)
 		},
 	}
 	cmd.Flags().StringVar(&addr, "addr", defaultListenAddr, "loopback address to bind")
@@ -122,10 +124,13 @@ type serveOptions struct {
 	EventsPath       string
 	OffPeakConfig    string
 	OffPeakFactor    float64
+	// Takeover marks the deploy hot-handoff start: the re-exec'd child is
+	// designated to take the pid file over from the instance being retired.
+	Takeover bool
 }
 
 func (o serveOptions) execArgs(addr string) []string {
-	return []string{"serve", "--addr", addr,
+	args := []string{"serve", "--addr", addr,
 		"--queue-timeout", o.QueueTimeout.String(),
 		"--quota-poll=" + strconv.FormatBool(o.QuotaPoll),
 		"--quota-provider", o.QuotaProvider,
@@ -134,6 +139,34 @@ func (o serveOptions) execArgs(addr string) []string {
 		"--events-path", o.EventsPath,
 		"--offpeak-config", o.OffPeakConfig,
 		"--offpeak-concurrency-factor", strconv.FormatFloat(o.OffPeakFactor, 'f', -1, 64)}
+	if o.Takeover {
+		args = append(args, "--takeover")
+	}
+	return args
+}
+
+// writePid records pid in the pid file atomically (temp file + rename), so
+// a concurrent reader (status/stop/deploy) never sees a half-written pid.
+func writePid(cfg app.Config, pid int) error {
+	path := pidFilePath(cfg)
+	if err := os.WriteFile(path+".tmp", []byte(strconv.Itoa(pid)), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
+}
+
+// ownsPidFile reports whether the calling serve process may record itself
+// in the pid file. The file is one slot per data dir, shared by every serve
+// that uses it, so it needs an owner: the daemon parent already wrote this
+// process (recorded == pid), a fresh start may claim a file that records
+// nobody alive, and a deploy handoff (--takeover) is designated to take it
+// over. A transient serve sharing the data dir while another proxy is live
+// must NOT claim the slot: it would overwrite the live daemon's record and
+// — on its own exit — delete it, leaving the daemon unrecorded (status
+// "running=false", stop/deploy blind) while it keeps serving.
+func ownsPidFile(cfg app.Config, pid int, takeover bool) bool {
+	recorded := readPid(cfg)
+	return recorded == pid || recorded == 0 || !pidAlive(recorded) || takeover
 }
 
 // spawnDaemon re-executes this binary with --daemon detached, writing the
@@ -141,7 +174,11 @@ func (o serveOptions) execArgs(addr string) []string {
 // already-running guard (deploy hot handoff starts beside the old instance).
 func spawnDaemon(cfg app.Config, addr string, opts serveOptions, takeover bool) error {
 	if !takeover {
-		if running := readPid(cfg); running > 0 {
+		// Refuse only when a live proxy is recorded. A stale pid file (its
+		// process gone) is not a running proxy: the start proceeds and
+		// replaces the record, instead of refusing with "already running"
+		// until someone clears the file by hand.
+		if running := readPid(cfg); running > 0 && pidAlive(running) {
 			return fmt.Errorf("proxy already running (pid %d)", running)
 		}
 	}
@@ -149,6 +186,7 @@ func spawnDaemon(cfg app.Config, addr string, opts serveOptions, takeover bool) 
 	if err != nil {
 		return fmt.Errorf("resolve executable: %w", err)
 	}
+	opts.Takeover = takeover
 	cmd := exec.Command(exe, opts.execArgs(addr)...)
 	cmd.Stdout, cmd.Stderr = nil, nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -156,7 +194,7 @@ func spawnDaemon(cfg app.Config, addr string, opts serveOptions, takeover bool) 
 		return fmt.Errorf("fork proxy: %w", err)
 	}
 	pid := cmd.Process.Pid
-	if err := os.WriteFile(pidFilePath(cfg), []byte(strconv.Itoa(pid)), 0o600); err != nil {
+	if err := writePid(cfg, pid); err != nil {
 		return fmt.Errorf("write pid file: %w", err)
 	}
 	fmt.Printf("proxy starting in background (pid %d, %s)\n", pid, addr)
@@ -164,7 +202,7 @@ func spawnDaemon(cfg app.Config, addr string, opts serveOptions, takeover bool) 
 }
 
 // runProxy runs the server in the foreground until interrupted.
-func runProxy(cfg app.Config, addr string, opts serveOptions) error {
+func runProxy(cfg app.Config, addr string, opts serveOptions, takeover bool) error {
 	store, err := cfg.OpenStore()
 	if err != nil {
 		return err
@@ -227,17 +265,21 @@ func runProxy(cfg app.Config, addr string, opts serveOptions) error {
 		startQuotaMonitor(ctx, store, cfg, opts, proxySrv)
 	}
 
-	// Best-effort pid file so status/stop work for foreground runs too.
+	// Pid file (see ownsPidFile): claim it only when this process is its
+	// owner, and remove it on exit only while it still names us — during a
+	// deploy hot handoff the replacement rewrites it before this (old)
+	// process exits, and blindly removing it would orphan the running
+	// proxy. A process that never owned it leaves it alone entirely.
 	pid := os.Getpid()
-	_ = os.WriteFile(pidFilePath(cfg), []byte(strconv.Itoa(pid)), 0o600)
-	// Only remove the pid file if it still names us: during a deploy hot
-	// handoff the replacement process rewrites it before this (old) process
-	// exits, and blindly removing it would orphan the running proxy.
-	defer func() {
-		if readPid(cfg) == pid {
-			_ = os.Remove(pidFilePath(cfg))
+	if ownsPidFile(cfg, pid, takeover) {
+		if err := writePid(cfg, pid); err == nil {
+			defer func() {
+				if readPid(cfg) == pid {
+					_ = os.Remove(pidFilePath(cfg))
+				}
+			}()
 		}
-	}()
+	}
 
 	fmt.Printf("agentvault proxy listening on http://%s (pid %d)\n", addr, pid)
 	return proxySrv.ListenAndServe(ctx, addr)
@@ -385,14 +427,65 @@ func stopCmd() *cobra.Command {
 				return fmt.Errorf("signal pid %d: %w", pid, err)
 			}
 			fmt.Printf("proxy stopped (pid %d)\n", pid)
-			_ = os.Remove(pidFilePath(cfg))
+			removePidIf(cfg, pid)
 			return nil
 		},
 	}
 }
 
+// removePidIf deletes the pid file only while it still names pid: a
+// concurrent start (watchdog rescue, deploy) may already have rewritten it
+// after the signal, and deleting that record would orphan the new proxy.
+func removePidIf(cfg app.Config, pid int) {
+	if readPid(cfg) == pid {
+		_ = os.Remove(pidFilePath(cfg))
+	}
+}
+
+// adoptLiveProxy is the status fallback for a missing or stale pid file:
+// before reporting the proxy down, ask the port. A healthy /healthz means
+// the record was lost, not the process (12-15: proxy.pid gone while the
+// proxy had been serving since 12-03). It returns the pid of the single
+// proxy-looking listener on addr and restores the record so stop/deploy see
+// the proxy again; 0 when nothing answers or several listeners share the
+// port (then the caller reports them and leaves the file alone — `make
+// deploy` is what retires extras).
+func adoptLiveProxy(cfg app.Config, addr string) int {
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://" + addr + "/healthz")
+	if err != nil {
+		return 0
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0
+	}
+	_, portRaw, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	port, err := strconv.Atoi(portRaw)
+	if err != nil {
+		return 0
+	}
+	pids := deploy.ProxyListenerPIDs(port)
+	if len(pids) == 0 {
+		return 0
+	}
+	if len(pids) > 1 {
+		fmt.Printf("warning: %d proxy listeners on %s (pids %v); run make deploy to retire the extras\n",
+			len(pids), addr, pids)
+		return pids[0]
+	}
+	if err := writePid(cfg, pids[0]); err != nil {
+		fmt.Printf("warning: could not restore %s: %v\n", pidFilePath(cfg), err)
+	}
+	return pids[0]
+}
+
 func statusCmd() *cobra.Command {
-	return &cobra.Command{
+	var addr string
+	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show proxy health, providers and cooldown state",
 		RunE: func(_ *cobra.Command, _ []string) error {
@@ -402,13 +495,20 @@ func statusCmd() *cobra.Command {
 			}
 			pid := readPid(cfg)
 			alive := pidAlive(pid)
+			if !alive {
+				// The pid file is missing or stale: the port decides.
+				if adopted := adoptLiveProxy(cfg, addr); adopted > 0 {
+					fmt.Printf("pid file missing or stale; adopted live listener pid %d\n", adopted)
+					pid, alive = adopted, true
+				}
+			}
 			fmt.Printf("pid: %d (running=%v)\n", pid, alive)
 			if !alive {
 				return nil
 			}
 			// Ask the proxy itself for routing observation.
 			client := &http.Client{Timeout: 2 * time.Second}
-			resp, err := client.Get("http://" + defaultListenAddr + "/admin/routing")
+			resp, err := client.Get("http://" + addr + "/admin/routing")
 			if err != nil {
 				fmt.Println("routing status: unreachable", err)
 				return nil
@@ -437,4 +537,8 @@ func statusCmd() *cobra.Command {
 			return nil
 		},
 	}
+	// The addr status probes; the production default. A dev instance on its
+	// own port passes its own (e.g. make serve-dev's :8788).
+	cmd.Flags().StringVar(&addr, "addr", defaultListenAddr, "loopback address the proxy serves")
+	return cmd
 }

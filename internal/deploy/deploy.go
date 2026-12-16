@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -41,6 +42,11 @@ type Options struct {
 	ProbeInterval time.Duration
 	ProbeTimeout  time.Duration
 	DrainTimeout  time.Duration
+	// ServeArgs are the production serve arguments forwarded to every start
+	// (replacement and rollback alike) after "serve" — the single source in
+	// scripts/serve.args, see LoadServeArgs. nil = the addr alone (the
+	// historical behaviour). "--daemon"/"--takeover" are always appended.
+	ServeArgs []string
 
 	// Hooks (nil = real implementation).
 	ReadPID    func() int
@@ -50,6 +56,10 @@ type Options struct {
 	StartPrev  func() error                     // rollback start from PrevBin
 	PIDListens func(pid int) bool               // does this pid hold a LISTEN socket on Port?
 	PortFree   func() bool                      // no LISTEN socket on Port?
+	// ListenerPIDs reports the proxy processes holding a LISTEN socket on
+	// Port (sorted). Consulted only when the pid file records nothing
+	// alive, to adopt a proxy whose pid file was lost.
+	ListenerPIDs func() []int
 }
 
 // Run performs the upgrade and returns only when the replacement is
@@ -67,7 +77,20 @@ func Run(o Options) error {
 
 	old := o.ReadPID()
 	stage("read old pid=" + itoa(old))
-	if old <= 0 || !o.Alive(old) {
+	var olds []int
+	if old > 0 && o.Alive(old) {
+		olds = []int{old}
+	} else {
+		// The pid file is missing or stale. Before starting fresh, look at
+		// the port: a live listener there is an unrecorded proxy (12-15: the
+		// pid file vanished while the proxy kept serving since 12-03). A
+		// plain start beside it would leave two proxies sharing the port
+		// under SO_REUSEPORT with the old one never drained, so the listener
+		// is adopted as the instance to retire.
+		olds = o.ListenerPIDs()
+		stage("unrecorded listeners=" + joinInts(olds))
+	}
+	if len(olds) == 0 {
 		// Nothing to protect: plain start, still probed before success.
 		pid, err := o.StartNew(false)
 		if err != nil {
@@ -89,19 +112,21 @@ func Run(o Options) error {
 	pid, err := o.StartNew(true)
 	stage("handoff started pid=" + itoa(pid) + " err=" + errStr(err))
 	if err != nil {
-		return fmt.Errorf("deploy: handoff start failed (old pid %d untouched): %w", old, err)
+		return fmt.Errorf("deploy: handoff start failed (old pids %s untouched): %w", joinInts(olds), err)
 	}
 	stage("probing handoff listen pid=" + itoa(pid))
 	if awaitPIDListens(o, pid) {
 		stage("handoff ok, draining old")
-		return drainOld(o, old)
+		return drainOld(o, olds)
 	}
 	stage("handoff never listened, fallback")
 
 	// The replacement never bound — expected exactly once, upgrading from a
 	// binary whose listener lacks SO_REUSEPORT. Fall back to stop→start.
 	o.Signal(pid, syscall.SIGKILL)
-	o.Signal(old, syscall.SIGTERM)
+	for _, old := range olds {
+		o.Signal(old, syscall.SIGTERM)
+	}
 	stage("fallback: awaiting port free")
 	awaitPortFree(o)
 	stage("port free")
@@ -125,21 +150,44 @@ func Run(o Options) error {
 	return nil
 }
 
-// drainOld signals the superseded instance and waits for it to exit,
-// escalating to SIGKILL past the drain budget.
-func drainOld(o Options, old int) error {
-	if err := o.Signal(old, syscall.SIGTERM); err != nil {
-		return fmt.Errorf("deploy: signal old pid %d: %w", old, err)
+// drainOld signals the superseded instance(s) and waits for every one to
+// exit, escalating to SIGKILL past the drain budget.
+func drainOld(o Options, olds []int) error {
+	for _, old := range olds {
+		if err := o.Signal(old, syscall.SIGTERM); err != nil {
+			return fmt.Errorf("deploy: signal old pid %d: %w", old, err)
+		}
 	}
 	deadline := time.Now().Add(o.DrainTimeout)
 	for time.Now().Before(deadline) {
-		if !o.Alive(old) {
+		if !anyAlive(o, olds) {
 			return nil
 		}
 		time.Sleep(o.ProbeInterval)
 	}
-	_ = o.Signal(old, syscall.SIGKILL)
+	for _, old := range olds {
+		if o.Alive(old) {
+			_ = o.Signal(old, syscall.SIGKILL)
+		}
+	}
 	return nil
+}
+
+func anyAlive(o Options, pids []int) bool {
+	for _, pid := range pids {
+		if o.Alive(pid) {
+			return true
+		}
+	}
+	return false
+}
+
+func joinInts(pids []int) string {
+	parts := make([]string, len(pids))
+	for i, p := range pids {
+		parts[i] = strconv.Itoa(p)
+	}
+	return "[" + strings.Join(parts, ",") + "]"
 }
 
 // awaitPIDListens polls until the given pid holds a LISTEN socket on the
@@ -218,9 +266,18 @@ func (o *Options) fillDefaults() {
 	if o.PortFree == nil {
 		o.PortFree = func() bool { return portFree(o.Port) }
 	}
+	if o.ListenerPIDs == nil {
+		o.ListenerPIDs = func() []int { return ProxyListenerPIDs(o.Port) }
+	}
+	// Without a serve-args file the start carries the addr alone (the
+	// historical behaviour); with one, the file is the whole configuration.
+	serveArgs := o.ServeArgs
+	if len(serveArgs) == 0 {
+		serveArgs = []string{"--addr", o.Addr}
+	}
 	if o.StartNew == nil {
 		o.StartNew = func(takeover bool) (int, error) {
-			if err := startDaemon(o.Bin, o.Addr, takeover); err != nil {
+			if err := startDaemon(o.Bin, serveArgs, takeover); err != nil {
 				return 0, err
 			}
 			// The serve parent writes the pid file before exiting, so the
@@ -229,7 +286,7 @@ func (o *Options) fillDefaults() {
 		}
 	}
 	if o.StartPrev == nil && o.PrevBin != "" {
-		o.StartPrev = func() error { return startDaemon(o.PrevBin, o.Addr, false) }
+		o.StartPrev = func() error { return startDaemon(o.PrevBin, serveArgs, false) }
 	}
 }
 
@@ -290,10 +347,13 @@ func portFree(port int) bool {
 	return !lsofListens("-iTCP:"+strconv.Itoa(port), "-sTCP:LISTEN", "-P", "-n")
 }
 
-// startDaemon launches bin as a detached proxy on addr. The serve parent
-// writes the pid file before exiting, which is how callers learn the new pid.
-func startDaemon(bin, addr string, takeover bool) error {
-	args := []string{"serve", "--addr", addr, "--daemon"}
+// startDaemon launches bin as a detached proxy with the given serve
+// arguments (everything after "serve"; "--addr host:port" at minimum). The
+// serve parent writes the pid file before exiting, which is how callers
+// learn the new pid.
+func startDaemon(bin string, serveArgs []string, takeover bool) error {
+	args := append([]string{"serve"}, serveArgs...)
+	args = append(args, "--daemon")
 	if takeover {
 		args = append(args, "--takeover")
 	}
@@ -304,4 +364,109 @@ func startDaemon(bin, addr string, takeover bool) error {
 		return fmt.Errorf("start %s: %v: %s", bin, err, strings.TrimSpace(stderr.String()))
 	}
 	return nil
+}
+
+// ---- unrecorded-listener discovery (pid file lost while the proxy lives) ----
+
+// ListenerCommands reports, per pid, the command name of every process
+// holding a LISTEN socket on port (lsof, -F pc). nil when lsof is
+// unavailable or nothing matches. One -i argument only: lsof ORs the -i
+// selectors (see lsofListens).
+func ListenerCommands(port int) map[int]string {
+	if _, err := exec.LookPath("lsof"); err != nil {
+		return nil
+	}
+	out, err := exec.Command("lsof", "-nP", "-iTCP:"+strconv.Itoa(port), "-sTCP:LISTEN", "-F", "pc").Output()
+	if err != nil && len(bytes.TrimSpace(out)) == 0 {
+		return nil
+	}
+	m := map[int]string{}
+	pid := 0
+	for _, line := range strings.Split(string(out), "\n") {
+		if len(line) < 2 {
+			continue
+		}
+		switch line[0] {
+		case 'p':
+			if n, err := strconv.Atoi(line[1:]); err == nil {
+				pid = n
+			} else {
+				pid = 0
+			}
+		case 'c':
+			if pid > 0 {
+				m[pid] = line[1:]
+			}
+		}
+	}
+	return m
+}
+
+// IsProxyCommand reports whether a lsof command name is the proxy binary
+// (agentvault, bin/agentvault, the agentvault.test test binary, ...). A
+// listener under any other name is never adopted or signalled.
+func IsProxyCommand(cmd string) bool {
+	return strings.Contains(strings.ToLower(cmd), "agentvault")
+}
+
+// ProxyListenerPIDs returns the sorted pids of proxy processes holding a
+// LISTEN socket on port.
+func ProxyListenerPIDs(port int) []int {
+	var pids []int
+	for pid, cmd := range ListenerCommands(port) {
+		if IsProxyCommand(cmd) {
+			pids = append(pids, pid)
+		}
+	}
+	sort.Ints(pids)
+	return pids
+}
+
+// ---- production serve arguments: scripts/serve.args ----
+
+// LoadServeArgs reads the production serve-arguments file — the single
+// source shared by `agentvault deploy --serve-args` and the watchdog rescue
+// (scripts/watchdog.sh via scripts/serve-args.sh). Format: one argv token
+// per line; blank lines and '#' comments are ignored; a bare ” is the
+// empty-string argument; $HOME / ${HOME} expand. "--daemon" and
+// "--takeover" belong to the starter, never to the file. Both readers must
+// parse identically — TestServeArgsBashParity pins it.
+func LoadServeArgs(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("deploy: read serve args %s: %w", path, err)
+	}
+	var args []string
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimRight(raw, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if trimmed == "''" || trimmed == `""` {
+			args = append(args, "")
+			continue
+		}
+		home := os.Getenv("HOME")
+		line = strings.ReplaceAll(line, "${HOME}", home)
+		line = strings.ReplaceAll(line, "$HOME", home)
+		if line == "--daemon" || line == "--takeover" {
+			return nil, fmt.Errorf("deploy: serve args file %s must not carry %s (the starter adds it)", path, line)
+		}
+		args = append(args, line)
+	}
+	if len(args) == 0 {
+		return nil, fmt.Errorf("deploy: serve args file %s has no arguments", path)
+	}
+	return args, nil
+}
+
+// ServeAddr returns the "--addr host:port" value carried by serve args.
+func ServeAddr(args []string) (string, error) {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--addr" && args[i+1] != "" {
+			return args[i+1], nil
+		}
+	}
+	return "", fmt.Errorf("deploy: serve args carry no --addr host:port")
 }

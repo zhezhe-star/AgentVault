@@ -1,5 +1,7 @@
 #!/bin/bash
-# AgentVault watchdog — launched periodically by launchd.
+# AgentVault watchdog — launched every 30s by launchd
+# (~/Library/LaunchAgents/com.agentvault.watchdog.plist; the installed copy
+# is tracked as scripts/com.agentvault.watchdog.plist).
 #
 # Design constraints:
 #   - launchd must NOT own the proxy process directly: `make deploy` starts a
@@ -7,7 +9,11 @@
 #     A KeepAlive-managed foreground server would be resurrected mid-deploy
 #     and fight the replacement for the port.
 #   - So this script only checks /healthz and, if the proxy is genuinely
-#     down, starts it with `serve --daemon` — the same mechanism `deploy` uses.
+#     down, starts it with `serve --daemon` — the same start `make deploy`
+#     performs, with the same arguments: scripts/serve.args is the single
+#     source for both. (The rescue used to pass --addr alone, which would
+#     have silently dropped every auto-mode argument: quota polling,
+#     affinity TTL, the events file, off-peak relaxation.)
 #   - Stale pid is handled by clearing the pid file when its process is dead
 #     before starting (deploy already does this; serve --daemon alone does not).
 #   - Runs as a user LaunchAgent so the macOS Keychain (where the keys live)
@@ -15,13 +21,28 @@
 
 set -u
 
-BIN="/Users/zhezhu/orca/AgentVault/bin/agentvault"
-ADDR="127.0.0.1:8787"
-PIDFILE="$HOME/.config/agentvault/proxy.pid"
-LOG="$HOME/.config/agentvault/watchdog.log"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Overrides (AGENTVAULT_BIN / AGENTVAULT_SERVE_ARGS / AGENTVAULT_HOME) exist
+# for sandbox smoke runs of this script; production leaves them unset.
+BIN="${AGENTVAULT_BIN:-$ROOT/bin/agentvault}"
+ARGS_FILE="${AGENTVAULT_SERVE_ARGS:-$ROOT/scripts/serve.args}"
+DATA_DIR="${AGENTVAULT_HOME:-$HOME/.config/agentvault}"
+PIDFILE="$DATA_DIR/proxy.pid"
+LOG="$DATA_DIR/watchdog.log"
 
 log() {
   printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG" 2>/dev/null
+}
+
+# shellcheck source=serve-args.sh
+. "$ROOT/scripts/serve-args.sh"
+if ! load_serve_args "$ARGS_FILE" || [ "${#SERVE_ARGS[@]}" -eq 0 ]; then
+  log "cannot load serve arguments from $ARGS_FILE — rescue disabled"
+  exit 1
+fi
+ADDR="$(serve_addr)" || {
+  log "$ARGS_FILE carries no --addr — rescue disabled"
+  exit 1
 }
 
 alive() {
@@ -35,6 +56,16 @@ read_pid() {
 
 healthy() {
   curl -fsS --max-time 3 "http://${ADDR}/healthz" >/dev/null 2>&1
+}
+
+# show_args renders the start arguments for the log line (no secrets: the
+# arguments are flags and paths only).
+show_args() {
+  local out="" a
+  for a in "${SERVE_ARGS[@]}"; do
+    out="$out $a"
+  done
+  printf 'serve%s --daemon\n' "$out"
 }
 
 # Fast path: healthy — do nothing. This also keeps us out of the way during
@@ -69,8 +100,8 @@ if [ -n "$pid" ] && ! alive "$pid"; then
   rm -f "$PIDFILE"
 fi
 
-log "proxy down — starting via serve --daemon"
-if "$BIN" serve --addr "$ADDR" --daemon >>"$LOG" 2>&1; then
+log "proxy down — starting via $(show_args)"
+if "$BIN" serve "${SERVE_ARGS[@]}" --daemon >>"$LOG" 2>&1; then
   sleep 1
   if healthy; then
     log "restart OK (pid $(read_pid))"
