@@ -305,3 +305,10 @@
 - 故障演练：`agentvault stop` 停掉 pid 45219 → 下一轮守护约 24s 后自动拉起新 pid 15667，healthz=200，真实 glm-5.3-flash 请求 200。验证成功。
 - 文档：README 新增 3.1 节（守护机制、维护命令、用户级 Agent 原因）；run-log 本条。守护脚本与 plist 为新增文件，连同 README/run-log 均未提交。
 
+
+## [2026-12-15T00:25:00+08:00] review: auto 模式两周校准复盘（M6-9，item 29）
+- 数据：`usage --json` 全量 19,647 条（11-28T19:01Z→12-14）+ pending_decision 表 + events 文件。报告全文见 item 29 评论（/tmp/av-calibration-report.md）。
+- 结论：路由规则无需调参；档位 deep 1,633/routine 162/bg 2；sticky 1,618/1,633；overflow=0；429 递减（36→2/日）；周配额峰值 79%→周五清零→46%，与设计吻合。auto-bg 降档不做（bg 两周 2 条）。
+- 发现：①[1m] 重绑 ping-pong——12-07 07:13–08:38 同一会话 53 次重绑、估计丢 13.5M cached tokens（亲和未写回 [1m] 变体，建议修）；②watchdog.sh 救援只带 --addr，会丢 auto 全套启动参数（降级风险）；③proxy.pid 缺失致 status 显示 running=false 而进程健康（观测误导）；④pending #2（12-03 bg 候选 74 tokens）挂 12 天待 owner 处理。
+- 口径备注：tokens_in 仅计非缓存输入（extract.go 不含 cache_read/creation），真实配额以上游轮询为准。
+- 待办：修复 PR（①+③，顺带统一 watchdog 启动参数）待 owner 批准后由 worker 开做；本条目随该 PR 落库。本条为追记，主 checkout 尚有 12-03 watchdog 工作未提交的改动（README/run-log/scripts），提交时注意分开。
