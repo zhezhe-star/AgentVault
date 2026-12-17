@@ -33,13 +33,16 @@ run: build
 # then drains the old process; if the handoff bind fails (first upgrade
 # from a pre-REUSEPORT binary) it falls back to stop→start, and every
 # failure path restores the previous binary from bin/agentvault.prev.
+# The proxy's start arguments come from scripts/serve.args — the single
+# source shared with the watchdog rescue (scripts/watchdog.sh).
+SERVE_ARGS := scripts/serve.args
 deploy: build
 	@if [ "$(BRANCH)" != "main" ]; then \
 		echo "==> 拒绝部署:生产升级只允许在 main 分支(当前: $(BRANCH));开发分支请用 make serve-dev (端口 $(DEV_PORT))" >&2; \
 		exit 1; \
 	fi
 	@if [ ! -f bin/agentvault.prev ]; then cp bin/agentvault bin/agentvault.prev; fi
-	@./bin/agentvault deploy --addr 127.0.0.1:$(PROD_PORT) --prev-bin bin/agentvault.prev
+	@./bin/agentvault deploy --serve-args $(SERVE_ARGS) --prev-bin bin/agentvault.prev
 	@cp bin/agentvault bin/agentvault.prev
 	@./bin/agentvault status
 

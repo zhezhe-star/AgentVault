@@ -14,6 +14,7 @@ import (
 
 	"github.com/zhezhe-star/AgentVault/internal/auto"
 	"github.com/zhezhe-star/AgentVault/internal/provider"
+	"github.com/zhezhe-star/AgentVault/internal/usage"
 )
 
 // TestSessionIDPriority covers the header priority chain (design §8):
@@ -183,10 +184,12 @@ func TestAffinityStickyEndToEnd(t *testing.T) {
 	}
 }
 
-// TestAffinityRebindCostRecorded: a session bound to a routine-tier model
+// TestAffinityStickyOverFreshPick: a session bound to a routine-tier model
 // that later sends a thinking request keeps the bound model (sticky wins
-// over the deep upgrade) and records the cache rebind cost into usage.
-func TestAffinityRebindCostRecorded(t *testing.T) {
+// over the deep upgrade). Nothing moved, so the usage record carries no
+// rebind marker and no cost — only a real move is priced (see
+// TestLongContextRebindWritesBackAffinity).
+func TestAffinityStickyOverFreshPick(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
@@ -197,11 +200,11 @@ func TestAffinityRebindCostRecorded(t *testing.T) {
 
 	// Hand-bind the session to the routine target (as a prior plain auto
 	// request would have).
-	srv.affinity.bind("rebind-session-01", "mockprov", "k1", "glm-5.3-flash")
+	srv.affinity.bind("sticky-session-02", "mockprov", "k1", "glm-5.3-flash")
 
 	req, _ := http.NewRequest(http.MethodPost, base+"/v1/chat/completions",
 		strings.NewReader(`{"model":"auto","thinking":{"type":"enabled"},"max_tokens":8000,"messages":[{"role":"user","content":"hi"}]}`))
-	req.Header.Set("X-Claude-Code-Session-Id", "rebind-session-01")
+	req.Header.Set("X-Claude-Code-Session-Id", "sticky-session-02")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("post: %v", err)
@@ -211,17 +214,162 @@ func TestAffinityRebindCostRecorded(t *testing.T) {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
 	rec1 := rec.last(t, 1)
-	if rec1.CacheRebindCost == 0 {
-		t.Fatalf("cache_rebind_cost not recorded: %+v", rec1)
+	if rec1.CacheRebindCost != 0 {
+		t.Fatalf("staying put must not be priced as a rebind: %+v", rec1)
 	}
-	if !strings.Contains(rec1.DecisionReason, "cache rebind") {
+	if strings.Contains(rec1.MatchedRule, "/rebind") || strings.Contains(rec1.DecisionReason, "cache rebind") {
+		t.Fatalf("staying put must not be annotated as a rebind: %+v", rec1)
+	}
+	if !strings.Contains(rec1.DecisionReason, "sticky session kept glm-5.3-flash") {
 		t.Fatalf("reason: %q", rec1.DecisionReason)
 	}
-	if rec1.TaskTier != string(auto.TierDeep) {
-		t.Fatalf("tier: %q", rec1.TaskTier)
+	if rec1.TaskTier != string(auto.TierDeep) || rec1.Model != "glm-5.3-flash" {
+		t.Fatalf("tier/model: %+v", rec1)
 	}
-	b, ok := srv.affinity.lookup("rebind-session-01")
+	b, ok := srv.affinity.lookup("sticky-session-02")
 	if !ok || b.model != "glm-5.3-flash" {
-		t.Fatalf("rebound binding: %+v ok=%v", b, ok)
+		t.Fatalf("binding: %+v ok=%v", b, ok)
+	}
+}
+
+// registerLongContextAlias adds the glm-5.4[1m] alias (the 1M-context
+// variant of glm-5.4) to the auto fixture's models table. Registered 1:1 so
+// the mock upstream's echo shows which alias the decision picked (in
+// production both aliases map to the same upstream id glm-5.4).
+func registerLongContextAlias(t *testing.T, srv *Server) {
+	t.Helper()
+	if err := srv.store.CreateModel(provider.Model{
+		ID: "mockprov/k1/glm-5.4[1m]", ProviderID: "mockprov", KeyID: "k1",
+		Name: auto.LongContextTarget, Upstream: auto.LongContextTarget,
+	}); err != nil {
+		t.Fatalf("CreateModel %s: %v", auto.LongContextTarget, err)
+	}
+}
+
+// oversizeBody builds an auto entrypoint request whose messages exceed the
+// long-context threshold (ContextChars/4 >= LongContextTokens).
+func oversizeBody(model string) string {
+	filler := strings.Repeat("x", auto.LongContextTokens*4+1000)
+	return `{"model":"` + model + `","max_tokens":64,"messages":[{"role":"user","content":"` + filler + `"}]}`
+}
+
+// at returns the i-th (0-based) usage record, waiting for it to land.
+func (u *usageRecorder) at(t *testing.T, i int) usage.Record {
+	t.Helper()
+	u.last(t, i+1)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.records[i]
+}
+
+// TestLongContextRebindWritesBackAffinity reproduces the 12-07 ping-pong
+// end to end: a deep session bound to glm-5.4 grows past the long-context
+// threshold. Before the fix every request of that session was decided as
+// "oversized → glm-5.4[1m]" and then pulled back onto the bound glm-5.4,
+// stamped "/rebind" with a full-context cost each time (53 in a row). Now
+// the first oversize request really moves to glm-5.4[1m] (one priced
+// rebind), the affinity is written back, and the session's later requests
+// — oversize or not — are sticky with no rebind.
+func TestLongContextRebindWritesBackAffinity(t *testing.T) {
+	var seen []string
+	upstream := upstreamEcho(t, &seen)
+	defer upstream.Close()
+	srv, rec := autoServer(t, upstream.URL)
+	registerLongContextAlias(t, srv)
+	base := startProxy(t, srv)
+
+	const session = "oversize-session-01"
+	// As a prior small-context auto-deep request would have left it.
+	srv.affinity.bind(session, "mockprov", "k1", "glm-5.4")
+
+	post := func(body string) {
+		req, _ := http.NewRequest(http.MethodPost, base+"/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("X-Claude-Code-Session-Id", session)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("post: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("status = %d", resp.StatusCode)
+		}
+	}
+
+	// Request 1: the context just went oversize. The long-context target
+	// must outrank the glm-5.4 binding and be priced as the one real rebind.
+	post(oversizeBody("auto-deep"))
+	if seen[0] != auto.LongContextTarget {
+		t.Fatalf("request 1 upstream saw %q, want the long-context target", seen[0])
+	}
+	r1 := rec.at(t, 0)
+	if r1.Model != auto.LongContextTarget || !strings.Contains(r1.MatchedRule, "/long-context") || !strings.Contains(r1.MatchedRule, "/rebind") {
+		t.Fatalf("request 1 must be the priced long-context rebind: %+v", r1)
+	}
+	if r1.CacheRebindCost < auto.LongContextTokens {
+		t.Fatalf("request 1 rebind cost = %d, want the oversize context size", r1.CacheRebindCost)
+	}
+	if b, ok := srv.affinity.lookup(session); !ok || b.model != auto.LongContextTarget {
+		t.Fatalf("affinity must be written back to %s: %+v ok=%v", auto.LongContextTarget, b, ok)
+	}
+
+	// Requests 2..4 (the ping-pong): same oversize context, same session.
+	// Sticky on glm-5.4[1m], no rebind marker, no cost.
+	for i := 2; i <= 4; i++ {
+		post(oversizeBody("auto-deep"))
+		if seen[i-1] != auto.LongContextTarget {
+			t.Fatalf("request %d upstream saw %q", i, seen[i-1])
+		}
+		ri := rec.at(t, i-1)
+		if ri.CacheRebindCost != 0 || strings.Contains(ri.MatchedRule, "/rebind") {
+			t.Fatalf("request %d must not rebind: %+v", i, ri)
+		}
+		if ri.MatchedRule != "pinned-deep/long-context" || !strings.Contains(ri.DecisionReason, "sticky session kept "+auto.LongContextTarget) {
+			t.Fatalf("request %d must be sticky on the long-context target: %+v", i, ri)
+		}
+	}
+
+	// Context later shrinks (compaction): the session keeps the [1m]
+	// binding rather than dropping its cache for a downgrade, stickily.
+	post(`{"model":"auto-deep","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)
+	if seen[4] != auto.LongContextTarget {
+		t.Fatalf("shrunk request upstream saw %q, want the kept %s binding", seen[4], auto.LongContextTarget)
+	}
+	r5 := rec.at(t, 4)
+	if r5.CacheRebindCost != 0 || strings.Contains(r5.MatchedRule, "/rebind") || !strings.Contains(r5.DecisionReason, "fresh pick glm-5.4 skipped") {
+		t.Fatalf("shrunk request must be a sticky keep, not a rebind: %+v", r5)
+	}
+}
+
+// TestLongContextOverrideBeatsFlashBinding: a routine session bound to
+// glm-5.3-flash that goes oversize moves to glm-5.4[1m] — flash rejects
+// >200k contexts, so the binding must not win here either.
+func TestLongContextOverrideBeatsFlashBinding(t *testing.T) {
+	var seen []string
+	upstream := upstreamEcho(t, &seen)
+	defer upstream.Close()
+	srv, rec := autoServer(t, upstream.URL)
+	registerLongContextAlias(t, srv)
+	base := startProxy(t, srv)
+
+	srv.affinity.bind("oversize-session-02", "mockprov", "k1", "glm-5.3-flash")
+	req, _ := http.NewRequest(http.MethodPost, base+"/v1/chat/completions", strings.NewReader(oversizeBody("auto")))
+	req.Header.Set("X-Claude-Code-Session-Id", "oversize-session-02")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if seen[0] != auto.LongContextTarget {
+		t.Fatalf("upstream saw %q, want %s", seen[0], auto.LongContextTarget)
+	}
+	r1 := rec.at(t, 0)
+	if r1.Model != auto.LongContextTarget || r1.CacheRebindCost == 0 || !strings.Contains(r1.MatchedRule, "/rebind") {
+		t.Fatalf("routine oversize must be a priced rebind off flash: %+v", r1)
+	}
+	if b, ok := srv.affinity.lookup("oversize-session-02"); !ok || b.model != auto.LongContextTarget {
+		t.Fatalf("affinity must be written back to %s: %+v ok=%v", auto.LongContextTarget, b, ok)
 	}
 }

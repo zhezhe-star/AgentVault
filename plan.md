@@ -223,3 +223,34 @@ shell rc 注释化）、`agentvault run` 环境变量注入（MCP/工具凭据�
 - serve 面：--events-path（默认 <data-dir>/auto-events.jsonl）、
   --offpeak-config、--offpeak-concurrency-factor 均经 serveOptions/execArgs
   daemon 透传；SetDeepSeekProvider 接 --deepseek-provider。
+
+### M6-9 校准复盘产出实施注记（2026-12-16，item 29）
+
+- **复盘结论**（run-log 2026-12-15 review 条目）：判档规则 / 别名语义 / e239 / 错峰
+  窗口 / DefaultTargets 均不调参；产出三件修复——[1m] 重绑 ping-pong（bug）、
+  proxy.pid 缺失（观测缺陷，连带 stop/deploy 失明）、watchdog 救援丢参（降级风险）。
+- **[1m] 重绑根因**（代码 + 生产库只读查询核实）：Decide 尾部亲和块只要「绑定模型 ≠
+  新选目标」就用绑定模型覆盖 TargetModel，长上下文重判（≥200k → glm-5.4[1m]）被
+  亲和压掉；12-07 的 53 条记录 model 全是 glm-5.4，每条都误标 `/rebind` 并按全上下
+  文计 cache_rebind_cost（合计 13.5M 是决策层估算而非实测丢失——生产里两个别名
+  upstream 同为 glm-5.4）。同根因还会让绑定 flash 的 routine 会话溢出后仍发 flash
+  （flash 拒 >200k）。
+- **修法与取舍**：长上下文重判是能力约束，压过亲和——溢出时恰好一次计价 rebind，
+  proxy onBind 把 [1m] 写回亲和，会话后续请求 sticky；`/rebind` 与
+  cache_rebind_cost 只记「真的换离绑定模型」的决策，保持绑定模型（跳过重选）记
+  `sticky session kept X (fresh pick Y skipped)`、代价 0。取舍：会话绑定 [1m] 后上
+  下文回落也不回切 glm-5.4（回切白丢缓存，保持安全默认）。未注册 glm-5.4[1m] 别
+  名的环境里溢出请求会 404（与未绑定会话的现状一致）。
+- **pid 文件所有权**：pid 文件是每个数据目录一个的共享槽位，须有所有者——serve 只
+  在「槽位空闲 / 记录进程已亡 / 记录即自己 / deploy 接棒」时写自己，退出时仅在文
+  件仍写着自己时删除；`serve --daemon` 对 stale pid 直接替换；`stop` 仅删仍指向被
+  停进程的记录。status 在记录缺失时探 /healthz 并认领端口上唯一的 proxy 监听进程、
+  补写 pid 文件；deploy 在无可用记录时认领未记录监听并在新实例 listening 后排空
+  （否则 SO_REUSEPORT 下旧实例成为永不退役的孤儿）。测试夹具永不对真实端口 lsof。
+- **启动参数单一来源**：`scripts/serve.args`（一行一个 argv，`''` 为空串，`$HOME`
+  展开）同时供 `make deploy`（`agentvault deploy --serve-args`，回滚实例同参）与
+  watchdog 救援（`scripts/serve-args.sh`）读取；Go/bash 两个读取器由 parity 测试
+  守住一致。`--daemon`/`--takeover` 由启动方追加。文件只写 prev 二进制也认识的
+  flag。
+- 12-03 已部署生产的 watchdog 工作与 12-15 复盘条目按主 checkout 原文分两笔提交落
+  库；本 PR 不合并、不 make deploy，部署由协调者从 main 主 checkout 执行。

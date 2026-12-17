@@ -3,6 +3,7 @@ package deploy
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -27,7 +28,10 @@ type fakeHarness struct {
 	// mean the start itself succeeded.
 	startErrs   []error
 	rollbackErr error
-	o           Options
+	// unrecorded is what the ListenerPIDs hook reports (set via
+	// withUnrecorded, which also marks those pids alive and listening).
+	unrecorded []int
+	o          Options
 }
 
 func newHarness(t *testing.T, oldPID int, oldAlive, oldListening bool) *fakeHarness {
@@ -88,8 +92,23 @@ func newHarness(t *testing.T, oldPID int, oldAlive, oldListening bool) *fakeHarn
 		},
 		PIDListens: func(pid int) bool { return h.listening[pid] },
 		PortFree:   func() bool { return true },
+		// Never the lsof default: tests must not discover — let alone
+		// signal — a real proxy on the host. Tests that need an unrecorded
+		// listener call h.withUnrecorded(...).
+		ListenerPIDs: func() []int { return h.unrecorded },
 	}
 	return h
+}
+
+// withUnrecorded registers live, listening proxy pids that the pid file
+// does not account for (discovered on the port when the file is missing or
+// stale).
+func (h *fakeHarness) withUnrecorded(pids ...int) {
+	h.unrecorded = append([]int(nil), pids...)
+	for _, pid := range pids {
+		h.alive[pid] = true
+		h.listening[pid] = true
+	}
 }
 
 func has(list []string, s string) bool {
@@ -218,10 +237,207 @@ func TestRunFallbackStartFailureRollsBack(t *testing.T) {
 	}
 }
 
+// TestRunAdoptsUnrecordedListener: the pid file is gone but a proxy is
+// still listening (12-15: proxy serving since 12-03, proxy.pid missing).
+// Deploy must hand off against that listener and drain it — a plain start
+// beside it would leave two proxies on the port under SO_REUSEPORT.
+func TestRunAdoptsUnrecordedListener(t *testing.T) {
+	h := newHarness(t, 0, false, false) // pid file: nothing recorded
+	h.withUnrecorded(77)
+	h.listenOnStart = true
+	if err := Run(h.o); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	startIdx, oldIdx := -1, -1
+	for i, e := range h.events {
+		if e == "start" && startIdx == -1 {
+			startIdx = i
+		}
+		if strings.HasPrefix(e, "signal:77:") && oldIdx == -1 {
+			oldIdx = i
+		}
+	}
+	if startIdx == -1 || oldIdx == -1 || oldIdx < startIdx {
+		t.Fatalf("adopted listener must be signalled after the replacement starts: %v", h.events)
+	}
+	if !has(h.events, "signal:77:terminated") || has(h.events, "rollback") {
+		t.Fatalf("adopted listener must be drained with SIGTERM, no rollback: %v", h.events)
+	}
+	if h.alive[77] {
+		t.Fatal("adopted listener still alive after the handoff")
+	}
+}
+
+// TestRunAdoptsWhenPidFileStale: same adoption when the pid file names a
+// process that is gone while an unrecorded listener serves the port.
+func TestRunAdoptsWhenPidFileStale(t *testing.T) {
+	h := newHarness(t, 42, false, false) // recorded pid 42 is dead
+	h.withUnrecorded(77)
+	h.listenOnStart = true
+	if err := Run(h.o); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !has(h.events, "signal:77:terminated") {
+		t.Fatalf("stale pid file must not hide the live listener: %v", h.events)
+	}
+	if has(h.events, "signal:42:terminated") {
+		t.Fatalf("a dead pid needs no signal: %v", h.events)
+	}
+}
+
+// TestRunAdoptsEveryUnrecordedListener: several unrecorded proxies (an
+// earlier orphan plus the current one) are all retired after the
+// replacement listens.
+func TestRunAdoptsEveryUnrecordedListener(t *testing.T) {
+	h := newHarness(t, 0, false, false)
+	h.withUnrecorded(70, 77)
+	h.listenOnStart = true
+	if err := Run(h.o); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	for _, pid := range []int{70, 77} {
+		if !has(h.events, "signal:"+strconv.Itoa(pid)+":terminated") {
+			t.Fatalf("listener %d not drained: %v", pid, h.events)
+		}
+	}
+	if h.alive[70] || h.alive[77] {
+		t.Fatal("an adopted listener survived the handoff")
+	}
+}
+
+// TestRunAdoptedHandoffBindFailFallsBack: with an adopted listener whose
+// socket lacks SO_REUSEPORT the replacement never binds; the fallback
+// kills the failed replacement, stops the adopted listener, waits for the
+// port and starts fresh.
+func TestRunAdoptedHandoffBindFailFallsBack(t *testing.T) {
+	h := newHarness(t, 0, false, false)
+	h.withUnrecorded(77)
+	calls := 0
+	h.o.StartNew = func(bool) (int, error) {
+		calls++
+		h.events = append(h.events, "start")
+		h.nextPID++
+		h.alive[h.nextPID] = true
+		if calls == 2 {
+			h.listening[h.nextPID] = true // fallback start binds fine
+		}
+		return h.nextPID, nil // handoff attempt never binds
+	}
+	if err := Run(h.o); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !has(h.events, "signal:100:killed") || !has(h.events, "signal:77:terminated") {
+		t.Fatalf("fallback must kill the failed replacement and stop the adopted listener: %v", h.events)
+	}
+	if has(h.events, "rollback") {
+		t.Fatalf("fallback start succeeded, no rollback expected: %v", h.events)
+	}
+}
+
+func TestLoadServeArgs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "serve.args")
+	src := "# production proxy serve arguments\n" +
+		"\n--addr\n127.0.0.1:8787\n--quota-poll=true\n--offpeak-config\n''\n" +
+		"--events-path\n$HOME/.config/agentvault/auto-events.jsonl\n--affinity-ttl\n${HOME}x\r\n"
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", "/home/owner")
+	args, err := LoadServeArgs(path)
+	if err != nil {
+		t.Fatalf("LoadServeArgs: %v", err)
+	}
+	want := []string{"--addr", "127.0.0.1:8787", "--quota-poll=true", "--offpeak-config", "",
+		"--events-path", "/home/owner/.config/agentvault/auto-events.jsonl", "--affinity-ttl", "/home/ownerx"}
+	if strings.Join(args, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("args:\n got %q\nwant %q", args, want)
+	}
+	addr, err := ServeAddr(args)
+	if err != nil || addr != "127.0.0.1:8787" {
+		t.Fatalf("ServeAddr = %q, %v", addr, err)
+	}
+	if _, err := ServeAddr([]string{"--quota-poll=true"}); err == nil {
+		t.Fatal("ServeAddr must require --addr")
+	}
+
+	for bad, want := range map[string]string{"serve\n--daemon": "--daemon", "serve\n--takeover": "--takeover"} {
+		if err := os.WriteFile(path, []byte(bad), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadServeArgs(path); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%q must be rejected naming %s, got %v", bad, want, err)
+		}
+	}
+	if err := os.WriteFile(path, []byte("# only comments\n\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadServeArgs(path); err == nil {
+		t.Fatal("an empty args file must be rejected")
+	}
+}
+
+// TestServeArgsBashParity pins the single-source contract: the Go reader
+// (deploy) and the bash reader (scripts/serve-args.sh, used by the watchdog
+// rescue) must produce the same argv from the committed scripts/serve.args.
+func TestServeArgsBashParity(t *testing.T) {
+	const file = "../../scripts/serve.args"
+	if _, err := os.Stat(file); err != nil {
+		t.Skipf("serve.args not reachable from this checkout: %v", err)
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("bash unavailable: %v", err)
+	}
+	// A fixed HOME so both readers expand $HOME the same way regardless of
+	// the machine running the test.
+	t.Setenv("HOME", "/home/parity")
+	goArgs, err := LoadServeArgs(file)
+	if err != nil {
+		t.Fatalf("LoadServeArgs: %v", err)
+	}
+	script := `source ../../scripts/serve-args.sh && load_serve_args ../../scripts/serve.args && printf '%s\x00' "${SERVE_ARGS[@]}"`
+	out, err := exec.Command(bash, "-c", script).Output()
+	if err != nil {
+		t.Fatalf("bash reader: %v\n%s", err, out)
+	}
+	bashArgs := strings.Split(strings.TrimRight(string(out), "\x00"), "\x00")
+	if strings.Join(bashArgs, "\x00") != strings.Join(goArgs, "\x00") {
+		t.Fatalf("bash and Go readers disagree on %s:\n bash %q\n go   %q", file, bashArgs, goArgs)
+	}
+	addr, err := ServeAddr(goArgs)
+	if err != nil {
+		t.Fatalf("committed serve.args: %v", err)
+	}
+	// The committed file is the production configuration (README §3): the
+	// loopback addr, and the auto-mode arguments the 12-03 process ran with.
+	for _, want := range []string{"--addr", "127.0.0.1:8787", "--queue-timeout", "2m0s", "--quota-poll=true",
+		"--quota-provider", "bigmodel", "--deepseek-provider", "deepseek", "--affinity-ttl", "2h0m0s",
+		"--events-path", "/home/parity/.config/agentvault/auto-events.jsonl", "--offpeak-config", "",
+		"--offpeak-concurrency-factor", "1.5"} {
+		if !contains(goArgs, want) {
+			t.Fatalf("committed serve.args lacks %q: %q", want, goArgs)
+		}
+	}
+	if addr != "127.0.0.1:8787" {
+		t.Fatalf("committed serve.args addr = %q", addr)
+	}
+}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
 // TestMakefileDeployOrder pins the structural invariant: build is a
 // prerequisite of deploy (so a build failure never reaches the stop path),
 // and the deploy body never invokes the bare stop command — the handoff
-// logic owns the lifecycle now.
+// logic owns the lifecycle now. It also pins the serve-argument single
+// source: deploy starts the proxy from scripts/serve.args, the very file
+// the watchdog rescue reads.
 func TestMakefileDeployOrder(t *testing.T) {
 	data, err := os.ReadFile("../../Makefile")
 	if err != nil {
@@ -237,6 +453,22 @@ func TestMakefileDeployOrder(t *testing.T) {
 	}
 	if !strings.Contains(body, "agentvault deploy") {
 		t.Fatal("deploy body must call the CLI deploy command")
+	}
+	if !strings.Contains(src, "SERVE_ARGS := scripts/serve.args") {
+		t.Fatal("Makefile must point SERVE_ARGS at scripts/serve.args")
+	}
+	if !strings.Contains(body, "--serve-args $(SERVE_ARGS)") {
+		t.Fatalf("deploy must start the proxy from scripts/serve.args: %q", body)
+	}
+	wd, err := os.ReadFile("../../scripts/watchdog.sh")
+	if err != nil {
+		t.Skipf("watchdog.sh not reachable from this checkout: %v", err)
+	}
+	if !strings.Contains(string(wd), "serve.args") {
+		t.Fatal("watchdog rescue must read its arguments from scripts/serve.args")
+	}
+	if strings.Contains(string(wd), `serve --addr "$ADDR" --daemon`) {
+		t.Fatal("watchdog rescue must not start the proxy with the addr alone")
 	}
 }
 

@@ -1,0 +1,28 @@
+# scripts/serve.args — the production proxy's start arguments. Single source.
+#
+# Consumers (both must parse this identically — pinned by TestServeArgsBashParity
+# in internal/deploy):
+#   - `make deploy`  → agentvault deploy --serve-args scripts/serve.args
+#   - scripts/watchdog.sh rescue → source scripts/serve-args.sh
+# Format: one argv token per line; blank lines and '#' lines are ignored;
+# a bare '' is the empty-string argument; $HOME / ${HOME} expand.
+# Everything after "serve" except --daemon / --takeover — the starter adds
+# those. Keep to flags bin/agentvault.prev understands too: a failed deploy
+# rolls back by restarting the previous binary with these same arguments.
+--addr
+127.0.0.1:8787
+--queue-timeout
+2m0s
+--quota-poll=true
+--quota-provider
+bigmodel
+--deepseek-provider
+deepseek
+--affinity-ttl
+2h0m0s
+--events-path
+$HOME/.config/agentvault/auto-events.jsonl
+--offpeak-config
+''
+--offpeak-concurrency-factor
+1.5

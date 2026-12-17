@@ -277,3 +277,59 @@
 - Dev 冒烟（:8788，--quota-poll=false，沙箱 AGENTVAULT_HOME=/tmp/m6c-smoke + 复用 127.0.0.1:18790 mock 上游）：①显式 test-model → 200 仅 X-Agentvault-Route: mockprov/test-model；②plans set --used-pct 96 灌档，auto-bg → decision_reason "…quota-critical (96% used); overflow candidate suppressed: deepseek unavailable"、off_peak=true（周五 10:55 在 GLM 14-18 窗外）、无 pending（§7 降级正确）；③补 deepseek 假 provider 行后同请求 → 头 "background:pinned-bg/overflow-candidate"、事件文件 1 行 pending_decision_created、CLI auto pending 展示 #1（est 7 tok）、usage overflow=false（本体未溢出，e239）；④/admin/routing auto={background:4,overflow_candidates:1,pending:1}；⑤console/api/pending GET 列表 → POST deny id=1 → CLI pending 空 → 再 filing → auto approve all → 空；⑥lsof 复核进程仅 127.0.0.1:8788 LISTEN 零对外连接。:8787 生产（pid 14169）未触碰、未 make deploy。
 - 冒烟清理：假 key mockprov/k1、deepseek/ds1 已 security delete-generic-password（find 复核均 not found）；沙箱 /tmp/m6c-smoke 已删。排障备注：memory secret 后端不跨 daemon re-exec 进程，冒烟须用钥匙串（AGENTVAULT_HOME 沙箱 + 真 HOME，勿覆盖 HOME——security -i 挂死旧坑）；add-key 须在 add-model 之前（add-model 自动建 key 行致 UNIQUE 冲突）。
 - PR：待本条提交推送后建 PR #11（标题注明 M6-C），不合并不部署。
+
+## [2026-12-02T01:12:00+08:00] evidence: 生产代理从停止状态恢复（make deploy）
+- 发现：服务已停，`~/.config/agentvault/proxy.pid` 残留 pid 45766（`status` 显示 running=false），8787/8788 均无 LISTEN，无 launchd 守护；代码侧 git 工作区干净、HEAD=origin/main（合并 PR #13），DB WAL 最后写入 12-01 22:34。
+- 启动流程（用户确认后，在 main 主 checkout）：复核分支 → `make deploy`（build → stop 残留 pid → 轮询确认 :8787 空闲 → `serve --addr 127.0.0.1:8787 --daemon` → 轮询确认监听 → status）→ 新 pid 95154。
+- 验证：跨 Bash 命令 `agentvault status` 仍 running=true；lsof 显示 agentvault 95154 仅 `127.0.0.1:8787` LISTEN；`/`、`/v1/models`、`/admin/routing` 均 HTTP 200；bigmodel 2 active keys/30 models、deepseek 1 key/1 model，冷却与熔断 key 均 0。
+- 文档：README.md 第 3 节补充生产重启流程（make deploy 七步）与启动后独立复核命令，并修正部署纪律条目的 `:8787` 排版。
+
+## [2026-12-02T10:08:00+08:00] evidence: stale pid 导致 make deploy 失败，清理后恢复
+- 发现：`status` 显示 pid 43365 running=false、8787 无 LISTEN，但 `proxy.pid` 仍残留 43365；`kill -0 43365` 确认进程早已不存在。
+- 故障现象：直接 `make deploy` 失败——`serve --daemon` 报 `proxy already running (pid 43365)`；Makefile 内置的 `agentvault stop` 在进程已不存在时只打印 `proxy not running` 而未清除 stale pid 文件，导致部署卡在自带的安全守卫上。
+- 处理：手动 `./bin/agentvault stop` 清掉 `~/.config/agentvault/proxy.pid` → 重跑 `make deploy` 成功，新 pid 45219。
+- 验证：跨命令 `status` running=true；lsof 显示 agentvault 45219 仅 `127.0.0.1:8787` LISTEN；`/`、`/v1/models`、`/admin/routing` 均 HTTP 200；bigmodel 2 active keys/30 models、deepseek 1 key/1 model，冷却与熔断 key 均 0。
+- 文档：README.md 第 3 节增补 stale pid 排障段（先 `agentvault stop` 清理再 `make deploy`）。
+
+## [2026-12-03T09:56:00+08:00] evidence: 报告「又断掉」——实为服务健康，未重启；修正过时文档
+- 用户反馈应用又断。核查：pid 45219 自 12-02 10:07 起未变、running=true、8787 LISTEN、三个端点 200；真实模型 glm-5.3-flash 短请求转发返回 200；系统日志无 crash/killed 记录；`/admin/routing` 全绿（cooling/breaker 0，deepseek_available=true，周配额余 23%、5h 余 99%）。结论：proxy 未断，无需重启。
+- 使用记录停在 08:10:30，近 24h 有 23 条 429、3 条 502（glm-5.4 大上下文 300s+ 超时）；08:04:48 一条 429 后 08:05 即恢复 200。推测客户端侧断连/停 requests 或被上游限流，非 proxy 进程故障。
+- 重要发现：代码 HEAD 已是 PR #14（76b67c9，zero-downtime deploy），`bin/agentvault` 10:07 构建已含 `handoff ok, draining old`/rollback 特性，`Makefile` 也已改为 `agentvault deploy`。但 12-02 写的 README 第 3 节仍描述旧版 stop→start 七步与 stale pid 手动清理排障——已过时且不准确。
+- 文档修正：README 第 3 节 `make deploy` 步骤改为 PR #14 无损热切换（SO_REUSEPORT 并行绑定→探活→排空旧进程→失败回滚 prev-bin）；排障段改为「先判定是否真断」的探活命令序列，并说明无 launchd 守护、429/502 需查 usage_records。
+- 未对运行中的生产实例做任何重启/停止操作。
+
+## [2026-12-03T10:02:00+08:00] evidence: 新增 launchd 崩溃自愈守护（用户授权）
+- 用户同意加守护服务。方案：用户级 LaunchAgent `~/Library/LaunchAgents/com.agentvault.watchdog.plist`（RunAtLoad + StartInterval=30），执行 `scripts/watchdog.sh` 只探 `/healthz`；健康零动作，确认 pid 不存活才清 stale pid 并 `serve --daemon` 拉起，日志 `~/.config/agentvault/watchdog.log`。
+- 设计取舍：不用 KeepAlive 直接托管 server——`make deploy` 热切换会在旧实例仍监听时起新实例并被 deploy 回收旧 pid，被 launchd 接管的进程会在 deploy 期间复活争抢端口；守护脚本只在真 down 时介入，避开该窗口。用户级 Agent（非 Daemon）必须为访问 Keychain 中的 key。
+- 加载：`plutil -lint` OK → `launchctl bootstrap gui/$(id -u)` 成功，run interval=30s。健康路径实跑无日志污染。
+- 故障演练：`agentvault stop` 停掉 pid 45219 → 下一轮守护约 24s 后自动拉起新 pid 15667，healthz=200，真实 glm-5.3-flash 请求 200。验证成功。
+- 文档：README 新增 3.1 节（守护机制、维护命令、用户级 Agent 原因）；run-log 本条。守护脚本与 plist 为新增文件，连同 README/run-log 均未提交。
+
+
+## [2026-12-15T00:25:00+08:00] review: auto 模式两周校准复盘（M6-9，item 29）
+- 数据：`usage --json` 全量 19,647 条（11-28T19:01Z→12-14）+ pending_decision 表 + events 文件。报告全文见 item 29 评论（/tmp/av-calibration-report.md）。
+- 结论：路由规则无需调参；档位 deep 1,633/routine 162/bg 2；sticky 1,618/1,633；overflow=0；429 递减（36→2/日）；周配额峰值 79%→周五清零→46%，与设计吻合。auto-bg 降档不做（bg 两周 2 条）。
+- 发现：①[1m] 重绑 ping-pong——12-07 07:13–08:38 同一会话 53 次重绑、估计丢 13.5M cached tokens（亲和未写回 [1m] 变体，建议修）；②watchdog.sh 救援只带 --addr，会丢 auto 全套启动参数（降级风险）；③proxy.pid 缺失致 status 显示 running=false 而进程健康（观测误导）；④pending #2（12-03 bg 候选 74 tokens）挂 12 天待 owner 处理。
+- 口径备注：tokens_in 仅计非缓存输入（extract.go 不含 cache_read/creation），真实配额以上游轮询为准。
+- 待办：修复 PR（①+③，顺带统一 watchdog 启动参数）待 owner 批准后由 worker 开做；本条目随该 PR 落库。本条为追记，主 checkout 尚有 12-03 watchdog 工作未提交的改动（README/run-log/scripts），提交时注意分开。
+
+## [2026-12-16T10:28:00+08:00] decision: M6-9 修复 PR 根因核实与修法（[1m] 重绑 / proxy.pid 缺失 / watchdog 丢参）
+- 根因核实（代码 + 生产库只读查询 `sqlite3 -readonly`，不触 :8787 进程）：①`auto.Decide` 尾部亲和块只要「绑定模型 ≠ 新选目标」就用绑定模型覆盖 TargetModel，长上下文重判（≥200k → glm-5.4[1m]）被亲和压掉；usage_records 里 12-07 07:13–08:38Z 的 53 条 `/rebind` 记录 **model 全是 glm-5.4**、status 全 200、cache_rebind_cost 合计 13,511,764——即每次都没真正换模型，却按全上下文计了代价。生产 models 表里 `glm-5.4[1m]` 的 upstream 同为 `glm-5.4`，所以 13.5M 是决策层估算而非实测丢失。同根因还会让绑定 flash 的 routine 会话溢出后仍发 flash（flash 拒 >200k）。②proxy.pid 缺失：pid 文件是每数据目录一个的共享槽位、无所有权——runProxy 无条件覆盖、退出时只要文件写着自己就删，stop 发信号后无条件删，status/deploy 只信文件。目录 mtime 12-07 17:48 为最后一次条目变更，具体删除路径无法还原（候选：同数据目录的临时前台 serve 退出清理、stop 竞态）。后果不止观测：status 误报 running=false，`make deploy` 会按「无旧实例」在 69142 旁起新实例（SO_REUSEPORT）且永不排空旧进程。③watchdog.sh 救援只带 `--addr`，丢 `--quota-poll/--affinity-ttl/--events-path/--offpeak-*`（当前值恰为默认值故暂未降级，但与 Makefile deploy 两处维护必漂移）。
+- 修法：长上下文重判是能力约束、压过亲和——溢出恰好一次计价 rebind，proxy `onBind` 把 [1m] 写回亲和，会话后续 sticky；`/rebind` 与 cache_rebind_cost 只记「真的换离绑定模型」的决策，保持绑定模型（跳过重选）改记 `sticky session kept X (fresh pick Y skipped)`、代价 0（原把「没换」也记成 rebind，正是 12-07 风暴被读成丢缓存的来源）。取舍：会话绑定 [1m] 后上下文回落也不回切 glm-5.4（回切白丢缓存，保留安全默认）；未注册 `glm-5.4[1m]` 别名的环境里溢出请求会 404（与未绑定会话现状一致）。
+- pid 文件：引入所有权规则（槽位空闲 / 记录进程已亡 / 记录即自己 / deploy `--takeover` 接棒 才写；退出时仅文件仍写着自己才删）；`serve --daemon` 对 stale pid 直接替换；stop 仅删仍指向被停进程的记录；status 记录缺失时探 /healthz、认领端口上唯一的 proxy 监听进程（lsof -F pc + 命令名含 agentvault）并补写 pid 文件；deploy 无可用记录时认领未记录监听、新实例 listening 后排空（多个全排）。测试夹具通过 ListenerPIDs 钩子注入，**永不对真实端口 lsof/发信号**。
+- 启动参数单一来源：`scripts/serve.args`（一行一个 argv、`''` 空串、`$HOME` 展开）供 `make deploy`（`agentvault deploy --serve-args`，回滚实例同参）与 watchdog 救援（`scripts/serve-args.sh`，bash 3.2 兼容）共用；Go/bash 读取器由 parity 测试守住。
+- 落库纪律：12-03 watchdog 工作与 12-15 复盘条目按主 checkout 原文分两笔提交（a8ba04d / 9d10766），改动在其后；主 checkout 只读未动。
+- 附带：PR #14 的 `TestReusePortHandoverNoRefusal` 在本机负载下 6 跑 2–4 挂（基线 76b67c9 同样挂），诊断为 macOS accept backlog（somaxconn=128）溢出即 RST——对单个普通 listener 同样复现，与 REUSEPORT 无关；且 macOS 上新连接全去最新绑定的 listener，旧服务器一条都没服务到。改为有界并发 + 预置一条旧服务器在途请求 + 全部被 handler 接收后再 Shutdown，负载下 40/40 绿（79742df）。
+
+## [2026-12-16T10:36:00+08:00] evidence: M6-9 修复实现与验证（回归测试 / 沙箱冒烟 / lint 全绿）
+- [1m] 回归：internal/auto `TestDecideLongContextOutranksAffinity`（搬一次→后续 sticky→回落保 [1m]→routine 脱 flash→bg 不迁→未绑定）+ `TestDecideSticky` 改写；internal/proxy `TestLongContextRebindWritesBackAffinity`（经转发 loop 端到端：第 1 请求落 [1m] 且 /long-context+/rebind、代价≥阈值、亲和写回；第 2–4 请求 sticky 零代价、matched_rule=pinned-deep/long-context；上下文回落后仍保 [1m] 并记 `fresh pick glm-5.4 skipped`）+ `TestLongContextOverrideBeatsFlashBinding`；`TestAffinityRebindCostRecorded` 改为 `TestAffinityStickyOverFreshPick`。**四组在旧 Decide（git show HEAD:internal/auto/auto.go）下全红、修复后全绿**。
+- pid/status/deploy：cmd/agentvault `serve_test.go` 7 组（pid 原子写读回 0600 无 tmp 残留 / ownsPidFile 五例含「在线 daemon 已记录则临时 serve 不得认领」/ removePidIf 只删自己的 / stop 端到端停掉替身进程并清记录 + 第二次 stop 清 stale / status 对进程内 httptest 监听（lsof 报 agentvault.test）认领并补写 pid 文件、再查走正常路径 / 无监听时 running=false 且不造记录 / --takeover 透传 daemon re-exec 且 12-03 全套参数齐）；internal/deploy 认领 4 组（pid 文件缺失 / 记录 stale / 多个未记录监听全排 / 认领后绑定失败走 stop→start）+ `LoadServeArgs`/`ServeAddr` + `TestServeArgsBashParity`（Go 与 /bin/bash 3.2 读同一 serve.args 逐 token 相等，且含 12-03 生产进程全部参数）+ Makefile deploy body 断言 `--serve-args $(SERVE_ARGS)` 与 watchdog 不再 `serve --addr "$ADDR" --daemon`。
+- 沙箱冒烟（:18787/:18788，一次性 AGENTVAULT_HOME=/tmp/m69-smoke，memory 后端，`--quota-poll=false`，零外联）：A `serve --daemon` pid 文件=daemon pid、status running=true、ps 命令行含全套参数；B 删 pid 文件 → status 打印 `adopted live listener pid N`、running=true、pid 文件补回=N；C 同数据目录另起端口的前台 serve 退出后 pid 文件仍=N、daemon 健康；D 再删 pid 文件 → `deploy --serve-args` 调试日志 `read old pid=0 → unrecorded listeners=[N] → handoff started → handoff ok, draining old`，新 pid 写回、旧 N 已排空；E `stop` 后跑 watchdog（AGENTVAULT_BIN/AGENTVAULT_SERVE_ARGS/AGENTVAULT_HOME 覆盖）→ 拉起的进程命令行含 --quota-poll/--affinity-ttl/--events-path/--offpeak-concurrency-factor，watchdog.log 记录实际参数；F 18787/18788 无残留监听、沙箱已删。
+- 验证：`make lint`（gofmt/vet/go test ./...）全绿 11 包；`go test -race ./...` 绿；proxy+auto `-count=2` 绿；负载下 handover 测试 40/40。
+- 红线复核：生产 :8787（pid 69142，12-03 16:59 起）未触碰、未 make deploy、生产 pid 文件状态未变（仍缺失，部署前见 PR 说明）；主 checkout 未写入；无新增第三方依赖；无 DB 迁移；测试与冒烟仅 httptest/回环假上游。
+
+## [2026-12-16T10:44:00+08:00] publish: M6-9 修复 PR #16 开出，CI 绿（不合并不部署）
+- PR：https://github.com/zhezhe-star/AgentVault/pull/16（base main，分支 zhezhe-star/m6-9-fix）。提交序列：a8ba04d 落库 12-03 watchdog 工作（原文）→ 9d10766 落库 12-15 复盘条目（原文）→ e82224f [1m] 修复 → d46bb78 pid/status/deploy + serve.args 单一来源 → 79742df handover 测试去抖 → 8653ae9 README/三件套 → 1d7de9b status 诊断提示 → ffcd420 quota 测试去竞态。
+- CI 首跑红：`TestQuotaPerKeyExhausted` "call 3 status = 200, want 429"。核查 main 最近六次 CI 全红且同一断言（PR #13 12-01 合并起），与本 PR 改动无关——usage 记录在响应流回之后才落库，测试在上一条记录落库前就断言下一次 429。修法：三个 quota 测试在每次被接受的调用后等待记录落库（`awaitRecordedTokens`）再发下一次；配额执行语义不变（ffcd420）。复跑 CI 绿（run 49703778108，test job SUCCESS，52s）。
+- 推送直连：全局 http.proxy=127.0.0.1:7897 停机，`git -c http.proxy= -c https.proxy= push` 可用；gh 走 `HTTPS_PROXY=` 同理。
+- 待协调者：合并批准后从 main 主 checkout `make deploy`。生产 pid 文件仍缺失，deploy 会认领 69142 为旧实例并在新实例 listening 后排空；或先跑一次 `./bin/agentvault status` 让新 status 把 pid 文件补回。

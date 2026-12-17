@@ -43,6 +43,28 @@ func postMessages(t *testing.T, base string) int {
 	return resp.StatusCode
 }
 
+// awaitRecordedTokens waits until the usage store holds `want` tokens for
+// the route. The usage sink fires after the response has been streamed back,
+// so the client can observe a 200 before its record lands; the next call's
+// quota check reads the store, and asserting the second call's 429 right
+// after the first call's response raced that insert (CI failed "call 3
+// status = 200, want 429" on main since 2026-12-01). keyID "" = every key
+// of the provider.
+func awaitRecordedTokens(t *testing.T, ustore *usage.Store, providerID, keyID string, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		in, out, err := ustore.SumTokensSince(providerID, keyID, time.Now().Add(-time.Hour))
+		if err == nil && in+out == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("recorded tokens for %s/%q = %d (+%d), want %d", providerID, keyID, in, out, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestQuotaPerKeyExhausted(t *testing.T) {
 	srv, ustore := quotaFixture(t)
 	// 15 tokens per call (10+5); cap the key at 30 → two calls pass, third 429s.
@@ -56,9 +78,11 @@ func TestQuotaPerKeyExhausted(t *testing.T) {
 	if got := postMessages(t, base); got != 200 {
 		t.Fatalf("call 1 status = %d, want 200", got)
 	}
+	awaitRecordedTokens(t, ustore, "mockanthropic", "ka", 15)
 	if got := postMessages(t, base); got != 200 {
 		t.Fatalf("call 2 status = %d, want 200", got)
 	}
+	awaitRecordedTokens(t, ustore, "mockanthropic", "ka", 30)
 	if got := postMessages(t, base); got != http.StatusTooManyRequests {
 		t.Fatalf("call 3 status = %d, want 429", got)
 	}
@@ -80,14 +104,14 @@ func TestQuotaPerProviderIndependent(t *testing.T) {
 	if got := postMessages(t, base); got != 200 {
 		t.Fatalf("call 1 status = %d, want 200", got)
 	}
+	awaitRecordedTokens(t, ustore, "mockanthropic", "", 15)
 	if got := postMessages(t, base); got != http.StatusTooManyRequests {
 		t.Fatalf("call 2 status = %d, want 429", got)
 	}
-	_ = ustore
 }
 
 func TestQuotaWindowRollsOver(t *testing.T) {
-	srv, _ := quotaFixture(t)
+	srv, ustore := quotaFixture(t)
 	// Tiny window: 15 tokens / 1 second. One call fills it; after the
 	// window rolls the quota is available again.
 	if err := srv.store.SetQuota(providerQuotaKey("ka", 15, 1)); err != nil {
@@ -97,6 +121,7 @@ func TestQuotaWindowRollsOver(t *testing.T) {
 	if got := postMessages(t, base); got != 200 {
 		t.Fatalf("call 1 status = %d", got)
 	}
+	awaitRecordedTokens(t, ustore, "mockanthropic", "ka", 15)
 	if got := postMessages(t, base); got != http.StatusTooManyRequests {
 		t.Fatalf("call 2 status = %d, want 429", got)
 	}
