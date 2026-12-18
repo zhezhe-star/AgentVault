@@ -11,12 +11,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
+	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/zhezhe-star/AgentVault/internal/app"
@@ -41,6 +46,30 @@ func (e *UpstreamError) Error() string {
 // concurrency queue before it is answered with 429 + Retry-After.
 const DefaultQueueTimeout = 120 * time.Second
 
+// UpstreamTimeout bounds one forwarded request end to end, streaming
+// included (the http.Client timeout in New): no answer, however long, can
+// outlive it. It is the second half of the drain budget's worst case (see
+// DefaultShutdownTimeout).
+const UpstreamTimeout = 10 * time.Minute
+
+// DefaultShutdownTimeout bounds the drain: how long SIGTERM/SIGINT waits
+// for in-flight requests — ones being forwarded and ones still in the FIFO
+// concurrency queue — before the process exits anyway. Sized from the
+// server's own worst case rather than a guess: a request waits at most
+// DefaultQueueTimeout (2m) for a slot and then at most UpstreamTimeout
+// (10m) for its answer, so 12m is the longest an in-flight request can
+// live and 15m covers it with slack. (5s — the value before 12-18 — is
+// shorter than one long streamed answer, and the wait was never actually
+// held; see drain.) deploy derives its drain budget from this constant
+// (deploy.DefaultDrainTimeout), so raising it here raises both; a
+// per-instance override (--shutdown-timeout) is read back by deploy.
+const DefaultShutdownTimeout = 15 * time.Minute
+
+// ErrDrainAborted is what Serve returns when a second SIGINT/SIGTERM
+// arrives during the drain: the operator asked to stop waiting, and the
+// remaining in-flight requests are cut by the exit.
+var ErrDrainAborted = errors.New("proxy: drain aborted by a second signal")
+
 // Server is the proxy HTTP server.
 type Server struct {
 	store  *provider.Store
@@ -59,6 +88,11 @@ type Server struct {
 	// queueTimeout bounds the FIFO wait when every provider of a model is
 	// at its concurrency ceiling.
 	queueTimeout time.Duration
+	// shutdownTimeout bounds the drain on SIGTERM/SIGINT (serve flag;
+	// DefaultShutdownTimeout). inFlight counts requests inside handlers,
+	// which is what the drain waits on and what its log lines report.
+	shutdownTimeout time.Duration
+	inFlight        atomic.Int64
 	// quotaUsedPct reports the most-binding plan usage percentage (0-100,
 	// -1 unknown) for the auto decision reason; wired by the serve command
 	// when quota polling is enabled (nil = no band annotation).
@@ -278,6 +312,9 @@ func (s *Server) SetAffinityTTL(d time.Duration) {
 // SetQueueTimeout overrides the FIFO queue wait budget (serve flag).
 func (s *Server) SetQueueTimeout(d time.Duration) { s.queueTimeout = d }
 
+// SetShutdownTimeout overrides the drain budget (serve flag).
+func (s *Server) SetShutdownTimeout(d time.Duration) { s.shutdownTimeout = d }
+
 // SetUsageSink installs the per-call usage recorder.
 func (s *Server) SetUsageSink(fn func(usage.Record)) { s.usageSink = fn }
 
@@ -467,15 +504,16 @@ func (s *Server) recordUsageCtx(ctx context.Context, r usage.Record) {
 // New builds a Server over the given stores.
 func New(store *provider.Store, sec secret.Store, service string) *Server {
 	s := &Server{
-		store:        store,
-		secret:       sec,
-		svc:          service,
-		keys:         newKeyCache(sec, service),
-		router:       newRouter(store, DefaultCooldown),
-		client:       &http.Client{Timeout: 10 * time.Minute},
-		mux:          http.NewServeMux(),
-		logger:       func(_ RequestLog) {},
-		queueTimeout: DefaultQueueTimeout,
+		store:           store,
+		secret:          sec,
+		svc:             service,
+		keys:            newKeyCache(sec, service),
+		router:          newRouter(store, DefaultCooldown),
+		client:          &http.Client{Timeout: UpstreamTimeout},
+		mux:             http.NewServeMux(),
+		logger:          func(_ RequestLog) {},
+		queueTimeout:    DefaultQueueTimeout,
+		shutdownTimeout: DefaultShutdownTimeout,
 	}
 	s.affinity = newSessionAffinity(s.router, DefaultAffinityTTL)
 	s.tierRequests = map[auto.Tier]int64{}
@@ -498,7 +536,8 @@ func New(store *provider.Store, sec secret.Store, service string) *Server {
 	return s
 }
 
-// ListenAndServe binds loopback only and serves until ctx is cancelled.
+// ListenAndServe binds loopback only and serves until ctx is cancelled, then
+// drains in-flight requests (see serve).
 func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 	if !isLoopbackHost(addr) {
 		return fmt.Errorf("proxy: refusing to bind non-loopback address %q", addr)
@@ -510,18 +549,83 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 	if err != nil {
 		return fmt.Errorf("proxy: listen %s: %w", addr, err)
 	}
+	return s.serve(ctx, ln)
+}
+
+// serve runs the HTTP server on ln until ctx is cancelled. Cancellation is
+// the drain: from that moment this process takes no new connections (under
+// a deploy's SO_REUSEPORT handoff they land on the replacement), while
+// every request already accepted — being forwarded or still queued on the
+// concurrency gate — runs to completion, bounded by the shutdown timeout
+// and abortable by a second signal (see drain). serve returns only once
+// the drain is over, so the caller's deferred cleanup and the process exit
+// happen after the in-flight requests, not in the middle of them.
+func (s *Server) serve(ctx context.Context, ln net.Listener) error {
 	srv := &http.Server{Handler: s.recoverMiddleware(s.mux)}
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
-	}()
-	err = srv.Serve(ln)
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ln) }()
+	select {
+	case err := <-serveErr:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
 	}
-	return err
+	return s.drain(srv)
+}
+
+// drain is the graceful-shutdown half of serve: close the listener, then
+// wait — really wait — for the active connections. Shutdown polls until
+// every connection is idle, i.e. until every handler has returned, and
+// gives up early only when its context ends. The previous shape ran
+// Shutdown in a side goroutine and returned behind srv.Serve's
+// ErrServerClosed, so the process exited milliseconds after SIGTERM with
+// the streamed answers still running: the 12-17 sandbox finding (one
+// answer cut at 433/2500 chunks, no end event to the client).
+//
+// Three log lines mark the lifecycle — start, complete, timeout (and the
+// abort) — carrying counts and durations only: no request data, by the
+// same construction as the rest of the proxy's logging.
+func (s *Server) drain(srv *http.Server) error {
+	start := time.Now()
+	timeout := s.shutdownTimeout
+	if timeout <= 0 {
+		timeout = DefaultShutdownTimeout
+	}
+	log.Printf("proxy: drain: closing listener; %d request(s) in flight; waiting up to %s", s.inFlight.Load(), timeout)
+
+	// A second SIGINT/SIGTERM during the wait means "stop waiting": an
+	// escape hatch for a drain that must not run its course, without
+	// reaching for SIGKILL. (The first signal is what got us here; the
+	// serve command's own NotifyContext has absorbed it already.)
+	force := make(chan os.Signal, 1)
+	signal.Notify(force, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(force)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	shutdownDone := make(chan error, 1)
+	go func() { shutdownDone <- srv.Shutdown(shutdownCtx) }()
+
+	elapsed := func() time.Duration { return time.Since(start).Round(time.Millisecond) }
+	select {
+	case <-force:
+		log.Printf("proxy: drain: aborted by a second signal after %s with %d request(s) still in flight; exiting", elapsed(), s.inFlight.Load())
+		return ErrDrainAborted
+	case err := <-shutdownDone:
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			log.Printf("proxy: drain: timed out after %s with %d request(s) still in flight; exiting cuts them (raise --shutdown-timeout to wait longer)", elapsed(), s.inFlight.Load())
+		case err != nil:
+			// Shutdown still waited for the connections; only the listener
+			// close reported trouble. Worth a line, not a failed exit.
+			log.Printf("proxy: drain: complete after %s; listener close error: %v", elapsed(), err)
+		default:
+			log.Printf("proxy: drain: complete after %s; every in-flight request finished", elapsed())
+		}
+	}
+	return nil
 }
 
 func isLoopbackHost(addr string) bool {
@@ -556,7 +660,11 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		// Counted for the drain: a request inside a handler is one the
+		// drain waits on (see serve).
+		s.inFlight.Add(1)
 		defer func() {
+			s.inFlight.Add(-1)
 			if p := recover(); p != nil {
 				http.Error(rec, fmt.Sprintf(`{"error":{"message":"proxy panic: %v"}}`, p), http.StatusInternalServerError)
 			}
