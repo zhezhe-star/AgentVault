@@ -580,3 +580,15 @@ tasks:
       run-log 2026-12-18T09:52 evidence 条目（:18787 沙箱：切换全程 healthz 60/60 个 200、
       旧实例等慢请求做完 4.8s 后退出、watchdog 救援与 SIGSTOP 卡死路径）；PR 与 CI 见
       run-log publish 条目
+  - id: M7-4
+    milestone: M7
+    title: deploy 默认在旧实例收到 SIGTERM 后立即返回；--wait-drain 保留等待（协调者追加，owner 口径：有任务进行中更新也要能完成）
+    status: complete
+    acceptance: >
+      默认路径：新实例 listening、旧实例收到 SIGTERM 且监听器关闭后 deploy 返回成功并打一行旧 pid 与排空上限，旧实例仍存活时不阻塞；TERM 后监听器仍在（卡死）打 WARNING；--wait-drain：等到旧实例退出才返回、预算耗尽才 SIGKILL 且最后一步；DrainBudget 只在 --wait-drain 使用，TestDrainBudgetCoversProxyShutdownTimeout 保留；Makefile deploy 目标后两步（cp .prev、status）在默认路径立即执行，.prev 在旧实例排空时被刷新无影响（分析 + 测试钉住顺序且不含 --wait-drain）
+    evidence: >
+      run-log 2026-12-18T10:15 decision/evidence 条目；internal/deploy TestRunDefaultReturnsWhileOldStillDraining /
+      TestRunDefaultNoteNamesServeArgsCap / TestRunDefaultWarnsWhenOldListenerStaysOpen /
+      TestRunWaitDrainWaitsForOldToFinish / TestRunDrainBudgetExhaustedSIGKILLLastResort / TestMakefileDeployOrder；
+      cmd/agentvault TestDeployFlagsDefaults；:18787 沙箱：默认 deploy 0.06s 返回、旧实例排空期间 healthz 30/30、
+      --wait-drain 等到退出 5.34s、SIGSTOP 卡死监听器 10s 后 WARNING
