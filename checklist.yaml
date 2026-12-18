@@ -534,3 +534,49 @@ tasks:
     evidence: >
       run-log 2026-12-16T10:36 evidence 条目：落库 commit a8ba04d / 9d10766；make lint
       11 包绿、-race 绿；handover 测试去抖 commit 79742df；PR #16 与 CI 绿见 run-log 2026-12-16T10:44 publish 条目
+
+  # ── M7: 热切换无损排空（item 73；2026-12-18）──
+  - id: M7-1
+    milestone: M7
+    title: 旧实例收到 SIGTERM 后在途请求做完再退出（转发中 + FIFO 排队中），上限可配置
+    status: complete
+    acceptance: >
+      根因先复现：helper 子进程跑真实 ListenAndServe，流式请求首分片后发 SIGTERM，旧代码
+      3ms 内切断流（unexpected EOF）并退出；修复后：该流完整收到全部分片与 [DONE]，期间新
+      连接被拒，进程在请求结束后才退出；FIFO 排队中的请求同样被转发并完成；超时用例在
+      --shutdown-timeout 到期时退出（不早不晚）；第二发 SIGTERM 立即停止等待；开始/完成/
+      超时各一行日志且不含密钥；默认上限 ≥ 10 分钟且给出取值依据；系统分配端口无写死
+    evidence: >
+      run-log 2026-12-18T09:35 decision 条目（复现输出）与 2026-12-18T09:52 evidence 条目；
+      internal/proxy/drain_test.go：TestSIGTERMLetsInFlightStreamFinish /
+      TestSIGTERMLetsQueuedRequestRunToo / TestSIGTERMDrainTimeoutExitsAtCap /
+      TestSecondSignalAbortsDrain（旧 serve 实现下四个全红，修复后全绿，-count=12 与
+      -cpu 1,2 稳定）；proxy.DefaultShutdownTimeout=15m（队列 2m + 上游客户端 10m + 余量）
+  - id: M7-2
+    milestone: M7
+    title: deploy 排空预算与 proxy 上限对齐 + pid 记录在排空开始时释放 + daemon 日志落盘
+    status: complete
+    acceptance: >
+      deploy 预算 ≥ 旧实例等待上限 + 余量，由同一常量推导并有测试钉住；serve args 里的
+      --shutdown-timeout 会抬高预算；drainOld 等到旧实例退出才返回，预算耗尽才 SIGKILL
+      且为最后一步并打 WARNING；serve --daemon re-exec 透传 --shutdown-timeout 且 --takeover
+      仍为最后一个参数；runProxy 排空开始即释放 pid 记录（在途请求仍在跑时）；daemon
+      stdout/stderr 落到 <data-dir>/proxy.log（0600）
+    evidence: >
+      run-log 2026-12-18T09:52 evidence 条目；internal/deploy TestDrainBudgetCoversProxy
+      ShutdownTimeout / TestRunDrainWaitsForOldToFinish / TestRunDrainBudgetExhaustedSIGKILL
+      LastResort / TestServeShutdownTimeoutFromArgs；cmd/agentvault TestServeTakeoverFlag
+      ThroughDaemonReexec（--shutdown-timeout）/ TestServeShutdownTimeoutFlagValidation /
+      TestRunProxyReleasesPidRecordWhenDrainStarts；:18787 沙箱演练 A–F
+  - id: M7-3
+    milestone: M7
+    title: serve stop / watchdog 行为不变坏 + 验证与 PR（lint/test 全绿、CI 绿、不合并不部署）
+    status: complete
+    acceptance: >
+      serve stop 仍立即返回并清记录，提示在途请求后台做完；watchdog 健康快路径在 deploy 期间
+      不介入、救援带全参、卡死路径 TERM→3s→KILL 仍能杀掉（SIGSTOP 演练）；go vet 与
+      go test ./... 全绿；PR 开出、CI 绿；不合并、不 make deploy、不碰 8787/8789
+    evidence: >
+      run-log 2026-12-18T09:52 evidence 条目（:18787 沙箱：切换全程 healthz 60/60 个 200、
+      旧实例等慢请求做完 4.8s 后退出、watchdog 救援与 SIGSTOP 卡死路径）；PR 与 CI 见
+      run-log publish 条目

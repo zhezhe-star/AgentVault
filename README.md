@@ -56,11 +56,13 @@ make deploy
 1. `go build -o bin/agentvault ./cmd/agentvault` 重新构建（构建失败在触碰线上 proxy 之前就中止）；
 2. 分支守卫：非 main 主 checkout 直接拒绝并退出；
 3. 若 `bin/agentvault.prev` 不存在，先把当前二进制备份为回滚版本；
-4. `agentvault deploy --serve-args scripts/serve.args --prev-bin bin/agentvault.prev` 执行升级：新实例经 `SO_REUSEPORT` 与旧实例并行绑定 `:8787`，每 200ms 探活（上限 10s），确认新实例 listening 后才向旧实例发信号排空；若并行绑定失败（例如从旧版无 REUSEPORT 的二进制首次升级），回退到 stop→start；
+4. `agentvault deploy --serve-args scripts/serve.args --prev-bin bin/agentvault.prev` 执行升级：新实例经 `SO_REUSEPORT` 与旧实例并行绑定 `:8787`，每 200ms 探活（上限 10s），确认新实例 listening 后才向旧实例发 `SIGTERM`；旧实例**立刻关闭监听器**（新连接从此全由新实例接），但**在途请求做完才退出**——包括正在转发的流式回答和还在 FIFO 队列里排队的请求（`--queue-timeout`，生产 2 分钟）。deploy 一直等到旧实例退出才返回，并打印 `old proxy [pid] signalled … (waiting up to 16m0s)` → `exited after Xs; its in-flight requests finished`；若并行绑定失败（例如从旧版无 REUSEPORT 的二进制首次升级），回退到 stop→start；
 5. 任一失败路径都会用 `bin/agentvault.prev` 回滚到上一版本（回滚实例用同一份 `scripts/serve.args` 启动），绝不把线上留在不可用状态；
 6. 用当前二进制刷新 `bin/agentvault.prev`，最后打印 `agentvault status`。
 
 **启动参数单一来源**：生产 proxy 的全部 `serve` 参数写在 `scripts/serve.args`（一行一个 argv，`''` 表示空串参数，`$HOME` 会展开）。`make deploy`（经 `agentvault deploy --serve-args`）与 §3.1 的 watchdog 救援都从这个文件取参数，两处读取方式一致（`internal/deploy` 的 parity 测试守住）。要改生产启动参数只改这个文件——deploy 起的新实例、回滚实例与 watchdog 拉起的实例自动一致；注意只写 `bin/agentvault.prev` 也认识的 flag，否则回滚会因 unknown flag 失败。`--daemon` / `--takeover` 由启动方追加，不要写进文件。
+
+**热切换时的在途请求**（PR #14 的热切换只保证新连接不断；12-17 沙箱实测有在途请求时，旧实例收到 `SIGTERM` 后毫秒级退出，一条流式回答在 deploy 瞬间被切断、客户端收不到结束事件）。现在旧实例收到 `SIGTERM` 后：关监听器 → 等在途请求（转发中 + 排队中）做完 → 退出。等待上限是 serve 参数 `--shutdown-timeout`，默认 **15 分钟**，取值依据是 proxy 自己的最坏情况：一条请求最多在队列里等 `--queue-timeout`（2 分钟），再最多等上游客户端超时（10 分钟），12 分钟之上留余量；到上限还没做完才退出（此时在途请求被切断）。再发一次 `SIGTERM`/`Ctrl-C` 立即停止等待（给排空卡住时的逃生口）。deploy 的排空预算从同一个常量推导：`proxy.DefaultShutdownTimeout + 1 分钟余量 = 16 分钟`，`TestDrainBudgetCoversProxyShutdownTimeout` 钉住「deploy 预算 ≥ proxy 上限 + 余量」，否则 deploy 会在旧实例还在合法排空时就 `SIGKILL`；到预算才 `SIGKILL`，只作最后兜底。要调上限就调 serve 的 `--shutdown-timeout`；写进 `scripts/serve.args` 的话 `agentvault deploy` 会读到它并把预算相应抬高——但要等 `bin/agentvault.prev` 也认识这个 flag（即本次升级已落地）之后再写，否则回滚会因 unknown flag 失败。观测：旧实例开始排空、排空完成或超时各打一行到 stderr（只有计数和时长，无请求体/头/密钥），daemon 的 stdout/stderr 现在落到 `~/.config/agentvault/proxy.log`（0600，追加写；此前是 `/dev/null`），deploy 自己也会把排空进度打在自己的 stderr 上。`agentvault serve stop` 发 `SIGTERM` 后立即返回并清掉 pid 记录：端口从此不再接受新连接，但在途请求会在后台做完（最长 `--shutdown-timeout`），进程可能比命令晚几分钟退出。pid 记录在排空开始时就释放，而不是退出时——它标记的是「在服务的实例」，否则 deploy 的回退路径、回滚或 watchdog 救援会被一个不再服务的进程以 `proxy already running` 挡住整个排空期。
 
 **pid 文件的所有权**（`~/.config/agentvault/proxy.pid`）：只有「pid 文件空闲 / 记录的进程已不存在 / 记录的就是自己 / deploy 热切换接棒」这四种情况，serve 进程才会把自己写进去，并且只在退出时文件仍写着自己才删除。同数据目录的临时前台 `serve`（例如另起端口调试）不会覆盖也不会删掉在线 daemon 的记录。`serve --daemon` 对记录的进程已不存在的 stale pid 直接替换，不再报 `proxy already running`。
 
@@ -107,6 +109,8 @@ agentvault status           # pid / 冷却 key / 熔断 key / provider 计数（
 救援启动的参数与 `make deploy` **同一来源**：脚本通过 `scripts/serve-args.sh` 读取 `scripts/serve.args`（§3「启动参数单一来源」），拉起时带全套参数（`--queue-timeout` / `--quota-poll` / `--affinity-ttl` / `--events-path` / `--offpeak-*` 等），探活地址也取自同一文件的 `--addr`。此前救援只带 `--addr`，一旦真由 watchdog 拉起，auto 模式的观测、亲和与配额轮询会静默退回默认值。`watchdog.log` 的拉起记录会写明实际参数，便于对账。
 
 之所以不直接让 launchd 用 KeepAlive 托管 server 进程：`make deploy` 的热切换会在旧实例仍监听时启动新实例（SO_REUSEPORT），再由 deploy 自己回收旧 pid；被 launchd 接管的进程会在 deploy 期间被复活并争抢端口。守护脚本避开这个窗口，只在真正 down 时介入。
+
+守护与排空（§3「热切换时的在途请求」）互不干扰：deploy 期间 healthz 始终由新实例应答，守护走健康快路径；旧实例排空时 pid 记录已指向新实例（热切换）或已释放（`serve stop`），守护的「pid 活着但 healthz 不答 → TERM → 等 3 秒 → KILL」路径只针对真卡死的进程，这一段保持不变，且 SIGKILL 不受新等待逻辑影响——卡死的网关照样杀得掉。
 
 安装 / 恢复守护（从 main 主 checkout）：
 

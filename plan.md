@@ -254,3 +254,36 @@ shell rc 注释化）、`agentvault run` 环境变量注入（MCP/工具凭据�
   flag。
 - 12-03 已部署生产的 watchdog 工作与 12-15 复盘条目按主 checkout 原文分两笔提交落
   库；本 PR 不合并、不 make deploy，部署由协调者从 main 主 checkout 执行。
+
+### M7 热切换无损排空实施注记（2026-12-18，item 73）
+
+- **问题**：`make deploy` 热切换下新连接无损（PR #14），但在途请求不无损——12-17 沙箱实测
+  （生产二进制副本当旧实例、备用端口、真实流式请求）：空闲切换 254 次探测全 200；有在途
+  请求时，一条流式回答数到 433/2500 在 deploy 瞬间被切断，客户端收不到结束事件。
+- **根因**（复现：helper 子进程跑真实 `ListenAndServe`，首分片后发 `SIGTERM`，3ms 后流以
+  `unexpected EOF` 结束、`ListenAndServe` 11ms 返回、进程退出）：`ListenAndServe` 在子协程
+  里调 `srv.Shutdown(5s)`，而 `srv.Serve(ln)` 在监听器关闭后立刻返回 `ErrServerClosed`，
+  函数随之返回、进程退出，那 5 秒没人等；且对 LLM 流式回答 5 秒本身也太短。
+- **修法**：`serve` 在 `ctx.Done()` 后真正等 `Shutdown` 返回——`Shutdown` 关监听器后轮询到
+  所有连接 idle（即所有 handler 返回）才返回，排队中的请求所在的连接同样处于 active，
+  故转发中与排队中都在等待范围。上限 `--shutdown-timeout`（默认 `proxy.DefaultShutdownTimeout
+  = 15m`：队列 2m + 上游客户端 10m 的最坏情况 12m 之上留余量）；到期退出；排空期间再收
+  一发 `SIGTERM`/`SIGINT` 立即退出（`ErrDrainAborted`）。开始 / 完成 / 超时 / 中止各一行
+  `log.Printf` 到 stderr，只含计数与时长。
+- **deploy 对齐**：`deploy.DefaultDrainTimeout = proxy.DefaultShutdownTimeout + DrainSlack(1m)
+  = 16m`，`DrainBudget(serve args 的 --shutdown-timeout)` 在显式更大值时抬高预算；
+  `TestDrainBudgetCoversProxyShutdownTimeout` 钉住关系。`drainOld` 打印 signalled / exited /
+  每 30s 仍在排空 / 预算耗尽才 `SIGKILL`（WARNING）。
+- **pid 记录**：`runProxy` 在排空开始（ctx.Done）与退出时各释放一次（仅当文件仍写着自己）。
+  记录标记「在服务的实例」；否则 deploy 回退 stop→start、回滚、watchdog 救援会被排空中的
+  进程以 `proxy already running` 挡住。
+- **daemon 日志**：`spawnDaemon` 把子进程 stdout/stderr 接到 `<data-dir>/proxy.log`
+  （0600 追加）而非 `/dev/null`，排空三行与 panic 栈才留得下来；内容按构造不含请求数据与密钥。
+- **不变的东西**：`scripts/serve.args` 未改（不写 `--shutdown-timeout`，默认生效；要写须等
+  prev 二进制也认识该 flag）；watchdog.sh 未改——deploy 期间 healthz 由新实例应答，排空中的
+  旧实例不在 pid 记录里，卡死路径 TERM→3s→KILL 不受新等待逻辑影响（SIGSTOP 演练验证）。
+- **测试**：`internal/proxy/drain_test.go`（test binary re-exec 成子进程 + 慢流式假上游 +
+  真 `SIGTERM`，系统分配端口）：在途流完整到 `[DONE]`、新连接被拒、请求结束后才退出；排队
+  请求同样做完；超时用例按上限退出；第二发信号中止。`internal/deploy`：预算关系、慢退出不
+  KILL、预算耗尽才 KILL 且最后一步、serve args 读上限。`cmd/agentvault`：execArgs 透传、flag
+  校验、`runProxy` 排空开始即释放 pid 记录。
