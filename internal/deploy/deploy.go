@@ -2,9 +2,12 @@
 // proxy. The invariant: the old process is only ever signalled after the
 // replacement is verifiably listening (hot handoff over SO_REUSEPORT), or —
 // when the handoff bind fails, e.g. the first upgrade from a pre-REUSEPORT
-// binary — after the caller has accepted the stop→start fallback. Every
-// failure path leaves the previous instance serving, or explicitly rolls it
-// back; build failures never reach this code (the Makefile builds first).
+// binary — after the caller has accepted the stop→start fallback. Once
+// signalled, the old process is given its whole drain budget to finish the
+// requests it already accepted (new connections are the replacement's by
+// then); SIGKILL past the budget is the last resort. Every failure path
+// leaves the previous instance serving, or explicitly rolls it back; build
+// failures never reach this code (the Makefile builds first).
 package deploy
 
 import (
@@ -17,6 +20,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/zhezhe-star/AgentVault/internal/proxy"
 )
 
 // Defaults for the probe loop: /healthz-style readiness at 200ms intervals,
@@ -24,11 +29,56 @@ import (
 const (
 	DefaultProbeInterval = 200 * time.Millisecond
 	DefaultProbeTimeout  = 10 * time.Second
-	// Old-process drain budget: graceful shutdown waits at most 5s for
-	// in-flight requests, then the process exits; 15s covers it with slack
-	// before escalating to SIGKILL.
-	DefaultDrainTimeout = 15 * time.Second
+	// DrainSlack is how much longer deploy waits past the retiring proxy's
+	// own drain budget before resorting to SIGKILL: the proxy needs a
+	// moment after its deadline to close its stores and exit, and the poll
+	// below notices at ProbeInterval granularity.
+	DrainSlack = time.Minute
+	// DefaultDrainTimeout is deploy's drain budget for the retiring
+	// instance(s): the proxy's own shutdown timeout plus slack. The two are
+	// one number seen from two sides — a budget shorter than the proxy's
+	// wait would SIGKILL it mid-drain and cut the very requests the drain
+	// exists to protect (TestDrainBudgetCoversProxyShutdownTimeout pins
+	// the relation). A --shutdown-timeout in the serve args raises the
+	// budget accordingly (DrainBudget). SIGKILL at the end of the budget
+	// is the last resort for a process that stopped draining, never the
+	// normal end of a handoff.
+	DefaultDrainTimeout = proxy.DefaultShutdownTimeout + DrainSlack
+	// drainProgressInterval is how often a long drain reports that the old
+	// instance is still finishing requests.
+	drainProgressInterval = 30 * time.Second
 )
+
+// DrainBudget returns deploy's drain budget for a proxy whose own drain
+// budget (serve --shutdown-timeout) is proxyShutdownTimeout: never below
+// DefaultDrainTimeout, and always at least the proxy's budget plus slack
+// when that is larger. 0 (the flag absent) selects the default.
+func DrainBudget(proxyShutdownTimeout time.Duration) time.Duration {
+	if proxyShutdownTimeout <= 0 {
+		return DefaultDrainTimeout
+	}
+	if b := proxyShutdownTimeout + DrainSlack; b > DefaultDrainTimeout {
+		return b
+	}
+	return DefaultDrainTimeout
+}
+
+// ServeShutdownTimeout reads the serve args' "--shutdown-timeout D" value
+// (0 when the flag is absent), so deploy can size its drain budget after
+// the configuration the retiring instance runs with.
+func ServeShutdownTimeout(args []string) (time.Duration, error) {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] != "--shutdown-timeout" {
+			continue
+		}
+		d, err := time.ParseDuration(args[i+1])
+		if err != nil || d <= 0 {
+			return 0, fmt.Errorf("deploy: serve args carry an invalid --shutdown-timeout %q", args[i+1])
+		}
+		return d, nil
+	}
+	return 0, nil
+}
 
 // Options parameterizes Run. The function hooks exist so tests can script
 // process starts/signals without spawning real binaries; zero-value hooks
@@ -151,26 +201,63 @@ func Run(o Options) error {
 }
 
 // drainOld signals the superseded instance(s) and waits for every one to
-// exit, escalating to SIGKILL past the drain budget.
+// finish its in-flight requests and exit — the proxy's own drain, bounded
+// by proxy.DefaultShutdownTimeout or its --shutdown-timeout — within the
+// drain budget (DefaultDrainTimeout, never less than that bound plus
+// slack). SIGKILL past the budget is the last resort for a process that
+// stopped draining; the requests still in flight on it are cut then, and
+// the operator is told so.
 func drainOld(o Options, olds []int) error {
 	for _, old := range olds {
 		if err := o.Signal(old, syscall.SIGTERM); err != nil {
 			return fmt.Errorf("deploy: signal old pid %d: %w", old, err)
 		}
 	}
-	deadline := time.Now().Add(o.DrainTimeout)
+	note("old proxy %s signalled; it finishes its in-flight requests before exiting (waiting up to %s)", joinInts(olds), o.DrainTimeout)
+	start := time.Now()
+	deadline := start.Add(o.DrainTimeout)
+	progress := start.Add(drainProgressInterval)
 	for time.Now().Before(deadline) {
 		if !anyAlive(o, olds) {
+			note("old proxy %s exited after %s; its in-flight requests finished", joinInts(olds), round(time.Since(start)))
 			return nil
+		}
+		if time.Now().After(progress) {
+			note("old proxy %s still draining after %s (budget %s)", joinInts(olds), round(time.Since(start)), o.DrainTimeout)
+			progress = progress.Add(drainProgressInterval)
 		}
 		time.Sleep(o.ProbeInterval)
 	}
-	for _, old := range olds {
-		if o.Alive(old) {
-			_ = o.Signal(old, syscall.SIGKILL)
+	stuck := alivePIDs(o, olds)
+	for _, old := range stuck {
+		_ = o.Signal(old, syscall.SIGKILL)
+	}
+	if len(stuck) == 0 {
+		note("old proxy %s exited as the %s drain budget ran out", joinInts(olds), o.DrainTimeout)
+		return nil
+	}
+	note("WARNING: drain budget %s exhausted; SIGKILL sent to old proxy %s as a last resort — any request still in flight there was cut", o.DrainTimeout, joinInts(stuck))
+	return nil
+}
+
+// note prints one operator-facing deploy line to stderr. Unlike the stage
+// trace it is unconditional: the drain can run for minutes, and what
+// happened to the old instance — finished, still going, or killed — is
+// exactly what the operator needs to see. Counts and pids only.
+func note(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "[deploy %s] %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
+}
+
+func round(d time.Duration) time.Duration { return d.Round(time.Millisecond) }
+
+func alivePIDs(o Options, pids []int) []int {
+	var alive []int
+	for _, pid := range pids {
+		if o.Alive(pid) {
+			alive = append(alive, pid)
 		}
 	}
-	return nil
+	return alive
 }
 
 func anyAlive(o Options, pids []int) bool {

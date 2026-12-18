@@ -20,7 +20,8 @@ import (
 // in the Makefile): the replacement and any rollback start with exactly the
 // arguments in it, the same file the watchdog rescue reads. The addr comes
 // from the file in that mode; without a file, --addr alone is used (the
-// historical behaviour).
+// historical behaviour). A --shutdown-timeout in the file also sizes the
+// drain budget for the instance being retired (deploy.DrainBudget).
 func deployCmd() *cobra.Command {
 	var addr string
 	var prevBin string
@@ -38,6 +39,10 @@ func deployCmd() *cobra.Command {
 				return fmt.Errorf("resolve binary: %w", err)
 			}
 			var serveArgs []string
+			// The drain budget follows the retiring instance's own wait: a
+			// --shutdown-timeout in the serve args raises it (DrainBudget),
+			// otherwise the default derived from the proxy's applies.
+			drainTimeout := deploy.DrainBudget(0)
 			if serveArgsPath != "" {
 				if serveArgs, err = deploy.LoadServeArgs(serveArgsPath); err != nil {
 					return err
@@ -45,6 +50,11 @@ func deployCmd() *cobra.Command {
 				if addr, err = deploy.ServeAddr(serveArgs); err != nil {
 					return err
 				}
+				shutdownTimeout, err := deploy.ServeShutdownTimeout(serveArgs)
+				if err != nil {
+					return err
+				}
+				drainTimeout = deploy.DrainBudget(shutdownTimeout)
 			}
 			_, portRaw, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -55,12 +65,13 @@ func deployCmd() *cobra.Command {
 				return fmt.Errorf("parse port in --addr %q: %w", addr, err)
 			}
 			opts := deploy.Options{
-				Addr:      addr,
-				Port:      port,
-				PIDFile:   pidFilePath(cfg),
-				Bin:       exe,
-				PrevBin:   prevBin,
-				ServeArgs: serveArgs,
+				Addr:         addr,
+				Port:         port,
+				PIDFile:      pidFilePath(cfg),
+				Bin:          exe,
+				PrevBin:      prevBin,
+				ServeArgs:    serveArgs,
+				DrainTimeout: drainTimeout,
 			}
 			return deploy.Run(opts)
 		},

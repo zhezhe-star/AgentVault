@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/zhezhe-star/AgentVault/internal/proxy"
 )
 
 // fakeHarness scripts process starts/signals for Run. alive/listening track
@@ -331,6 +333,147 @@ func TestRunAdoptedHandoffBindFailFallsBack(t *testing.T) {
 	}
 	if has(h.events, "rollback") {
 		t.Fatalf("fallback start succeeded, no rollback expected: %v", h.events)
+	}
+}
+
+// TestRunDrainWaitsForOldToFinish: the real proxy does not die on SIGTERM —
+// it closes its listener and keeps draining in-flight requests, possibly
+// for minutes. Deploy must wait that out without ever reaching for
+// SIGKILL, and only report success once the old process is gone.
+func TestRunDrainWaitsForOldToFinish(t *testing.T) {
+	h := newHarness(t, 42, true, true)
+	h.listenOnStart = true
+	aliveChecks := 0
+	h.o.Signal = func(pid int, sig syscall.Signal) error {
+		h.events = append(h.events, "signal:"+strconv.Itoa(pid)+":"+sig.String())
+		if sig == syscall.SIGKILL {
+			h.alive[pid] = false
+		}
+		if sig == syscall.SIGTERM {
+			h.listening[pid] = false // listener closed at once; the drain begins
+		}
+		return nil
+	}
+	h.o.Alive = func(pid int) bool {
+		h.alive[pid] = h.alive[pid] && aliveChecks < 5 // exits after five polls of draining
+		aliveChecks++
+		return h.alive[pid]
+	}
+	h.o.DrainTimeout = time.Second // room for the drain; must not be needed
+	if err := Run(h.o); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if aliveChecks < 5 {
+		t.Fatalf("deploy did not wait for the draining old process: %d alive check(s)", aliveChecks)
+	}
+	if has(h.events, "signal:42:killed") {
+		t.Fatalf("a draining old process must never be SIGKILLed inside its budget: %v", h.events)
+	}
+	if has(h.events, "rollback") {
+		t.Fatalf("a completed drain needs no rollback: %v", h.events)
+	}
+}
+
+// TestRunDrainBudgetExhaustedSIGKILLLastResort: an old process that never
+// stops draining is SIGKILLed — once, after the whole budget, as the last
+// thing deploy does — and the deploy itself still counts as done.
+func TestRunDrainBudgetExhaustedSIGKILLLastResort(t *testing.T) {
+	h := newHarness(t, 42, true, true)
+	h.listenOnStart = true
+	h.o.Signal = func(pid int, sig syscall.Signal) error {
+		h.events = append(h.events, "signal:"+strconv.Itoa(pid)+":"+sig.String())
+		if sig == syscall.SIGKILL {
+			h.alive[pid] = false
+		}
+		return nil // SIGTERM changes nothing: wedged
+	}
+	h.o.DrainTimeout = 100 * time.Millisecond
+	start := time.Now()
+	if err := Run(h.o); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < h.o.DrainTimeout {
+		t.Fatalf("deploy SIGKILLed %s in, before the %s budget was spent", elapsed, h.o.DrainTimeout)
+	}
+	if h.events[len(h.events)-1] != "signal:42:killed" || strings.Count(strings.Join(h.events, ","), "signal:42:killed") != 1 {
+		t.Fatalf("SIGKILL must be the single, final act: %v", h.events)
+	}
+	if has(h.events, "rollback") {
+		t.Fatalf("the replacement is serving; no rollback: %v", h.events)
+	}
+}
+
+// TestDrainBudgetCoversProxyShutdownTimeout pins the relation the drain
+// rests on: deploy's budget is the proxy's own wait plus slack, so the
+// proxy is never killed while it is still, legitimately, draining. Either
+// constant moving alone breaks this test.
+func TestDrainBudgetCoversProxyShutdownTimeout(t *testing.T) {
+	if DefaultDrainTimeout < proxy.DefaultShutdownTimeout+DrainSlack {
+		t.Fatalf("DefaultDrainTimeout %s is below the proxy's drain %s + %s slack: the proxy would be SIGKILLed mid-drain",
+			DefaultDrainTimeout, proxy.DefaultShutdownTimeout, DrainSlack)
+	}
+	if proxy.DefaultShutdownTimeout < 10*time.Minute {
+		t.Fatalf("proxy.DefaultShutdownTimeout %s: a long answer plus the %s queue budget does not fit under 10m",
+			proxy.DefaultShutdownTimeout, proxy.DefaultQueueTimeout)
+	}
+	// The default is derived, not guessed: queue wait + one whole upstream
+	// request (UpstreamTimeout also bounds streamed answers) must fit.
+	if proxy.DefaultShutdownTimeout < proxy.DefaultQueueTimeout+proxy.UpstreamTimeout {
+		t.Fatalf("proxy.DefaultShutdownTimeout %s does not cover queue (%s) + upstream client (%s) worst case",
+			proxy.DefaultShutdownTimeout, proxy.DefaultQueueTimeout, proxy.UpstreamTimeout)
+	}
+	for _, tc := range []struct {
+		name     string
+		shutdown time.Duration
+	}{
+		{"flag absent: the default", 0},
+		{"flag at the proxy default", proxy.DefaultShutdownTimeout},
+		{"an operator override above the default", proxy.DefaultShutdownTimeout + 15*time.Minute},
+		{"an override far above", time.Hour},
+	} {
+		got := DrainBudget(tc.shutdown)
+		if got < DefaultDrainTimeout || got < tc.shutdown+DrainSlack {
+			t.Fatalf("%s: DrainBudget(%s) = %s, want >= max(%s, %s + %s)", tc.name, tc.shutdown, got, DefaultDrainTimeout, tc.shutdown, DrainSlack)
+		}
+	}
+	// The committed production configuration carries no override, so the
+	// default pair governs a real deploy.
+	args, err := LoadServeArgs("../../scripts/serve.args")
+	if err != nil {
+		t.Skipf("serve.args not reachable from this checkout: %v", err)
+	}
+	d, err := ServeShutdownTimeout(args)
+	if err != nil {
+		t.Fatalf("committed serve.args: %v", err)
+	}
+	if d != 0 || DrainBudget(d) != DefaultDrainTimeout {
+		t.Fatalf("committed serve.args sets --shutdown-timeout %s; the deploy budget for it is %s", d, DrainBudget(d))
+	}
+}
+
+// TestServeShutdownTimeoutFromArgs: deploy sizes the drain budget after the
+// retiring instance's --shutdown-timeout when the serve args carry one.
+func TestServeShutdownTimeoutFromArgs(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want time.Duration
+	}{
+		{[]string{"--addr", "127.0.0.1:8787"}, 0},
+		{[]string{"--shutdown-timeout", "30m", "--addr", "127.0.0.1:8787"}, 30 * time.Minute},
+		{[]string{"--addr", "127.0.0.1:8787", "--shutdown-timeout", "45s"}, 45 * time.Second},
+	} {
+		got, err := ServeShutdownTimeout(tc.args)
+		if err != nil || got != tc.want {
+			t.Fatalf("ServeShutdownTimeout(%q) = %s, %v; want %s", tc.args, got, err, tc.want)
+		}
+		if got > 0 && DrainBudget(got) < got+DrainSlack {
+			t.Fatalf("DrainBudget(%s) does not cover %s + slack", got, got)
+		}
+	}
+	for _, bad := range []string{"0s", "-1m", "abc"} {
+		if _, err := ServeShutdownTimeout([]string{"--shutdown-timeout", bad}); err == nil {
+			t.Fatalf("--shutdown-timeout %q must be rejected", bad)
+		}
 	}
 }
 
