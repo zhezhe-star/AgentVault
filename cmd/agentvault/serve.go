@@ -48,6 +48,7 @@ func serveCmd() *cobra.Command {
 	var daemon bool
 	var takeover bool
 	var queueTimeout time.Duration
+	var shutdownTimeout time.Duration
 	var quotaPoll bool
 	var quotaProvider string
 	var deepseekProvider string
@@ -62,6 +63,9 @@ func serveCmd() *cobra.Command {
 			if queueTimeout < 0 {
 				return fmt.Errorf("--queue-timeout must be non-negative")
 			}
+			if shutdownTimeout <= 0 {
+				return fmt.Errorf("--shutdown-timeout must be positive (the drain is always bounded)")
+			}
 			if offpeakFactor < 1 {
 				return fmt.Errorf("--offpeak-concurrency-factor must be >= 1")
 			}
@@ -74,6 +78,7 @@ func serveCmd() *cobra.Command {
 			}
 			opts := serveOptions{
 				QueueTimeout:     queueTimeout,
+				ShutdownTimeout:  shutdownTimeout,
 				QuotaPoll:        quotaPoll,
 				QuotaProvider:    quotaProvider,
 				DeepSeekProvider: deepseekProvider,
@@ -97,6 +102,8 @@ func serveCmd() *cobra.Command {
 		"allow starting alongside a running proxy (deploy hot handoff)")
 	cmd.Flags().DurationVar(&queueTimeout, "queue-timeout", proxy.DefaultQueueTimeout,
 		"max wait in the concurrency queue before answering 429 (e.g. 120s)")
+	cmd.Flags().DurationVar(&shutdownTimeout, "shutdown-timeout", proxy.DefaultShutdownTimeout,
+		"on SIGTERM/SIGINT: how long to let in-flight requests (forwarding or queued) finish before exiting (e.g. 15m0s; a second signal stops waiting)")
 	cmd.Flags().BoolVar(&quotaPoll, "quota-poll", true,
 		"poll the GLM hidden quota endpoint into plans (disable for offline/dev smoke)")
 	cmd.Flags().StringVar(&quotaProvider, "quota-provider", "bigmodel",
@@ -116,7 +123,11 @@ func serveCmd() *cobra.Command {
 
 // serveOptions carries the serve flag values through the daemon re-exec.
 type serveOptions struct {
-	QueueTimeout     time.Duration
+	QueueTimeout time.Duration
+	// ShutdownTimeout is the drain budget (serve --shutdown-timeout). The
+	// zero value means the proxy default, so a caller that builds the
+	// options by hand still re-execs a valid command line.
+	ShutdownTimeout  time.Duration
 	QuotaPoll        bool
 	QuotaProvider    string
 	DeepSeekProvider string
@@ -130,8 +141,13 @@ type serveOptions struct {
 }
 
 func (o serveOptions) execArgs(addr string) []string {
+	shutdownTimeout := o.ShutdownTimeout
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = proxy.DefaultShutdownTimeout
+	}
 	args := []string{"serve", "--addr", addr,
 		"--queue-timeout", o.QueueTimeout.String(),
+		"--shutdown-timeout", shutdownTimeout.String(),
 		"--quota-poll=" + strconv.FormatBool(o.QuotaPoll),
 		"--quota-provider", o.QuotaProvider,
 		"--deepseek-provider", o.DeepSeekProvider,
@@ -177,7 +193,10 @@ func spawnDaemon(cfg app.Config, addr string, opts serveOptions, takeover bool) 
 		// Refuse only when a live proxy is recorded. A stale pid file (its
 		// process gone) is not a running proxy: the start proceeds and
 		// replaces the record, instead of refusing with "already running"
-		// until someone clears the file by hand.
+		// until someone clears the file by hand. A draining instance is not
+		// recorded either (runProxy releases the record when its drain
+		// starts), so this guard never trips on a process that no longer
+		// serves.
 		if running := readPid(cfg); running > 0 && pidAlive(running) {
 			return fmt.Errorf("proxy already running (pid %d)", running)
 		}
@@ -188,10 +207,13 @@ func spawnDaemon(cfg app.Config, addr string, opts serveOptions, takeover bool) 
 	}
 	opts.Takeover = takeover
 	cmd := exec.Command(exe, opts.execArgs(addr)...)
-	cmd.Stdout, cmd.Stderr = nil, nil
+	cmd.Stdout, cmd.Stderr = daemonLog(cfg)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("fork proxy: %w", err)
+	}
+	if f, ok := cmd.Stdout.(*os.File); ok {
+		_ = f.Close() // the child holds its own descriptor now
 	}
 	pid := cmd.Process.Pid
 	if err := writePid(cfg, pid); err != nil {
@@ -199,6 +221,24 @@ func spawnDaemon(cfg app.Config, addr string, opts serveOptions, takeover bool) 
 	}
 	fmt.Printf("proxy starting in background (pid %d, %s)\n", pid, addr)
 	return nil
+}
+
+// daemonLogFile is where the detached proxy's stdout/stderr land.
+func daemonLogFile(cfg app.Config) string { return filepath.Join(cfg.DataDir, "proxy.log") }
+
+// daemonLog wires the detached proxy's stdout/stderr to <data dir>/proxy.log
+// (0600, appended) instead of /dev/null: the drain lines — start, finished,
+// timed out — and any panic trace were previously written into the void, so
+// the production proxy left no trace of what happened to it. The file is
+// metadata only, like every other log here: the proxy's logging discipline
+// excludes request data and keys by construction. A log that cannot be
+// opened never blocks a start; output is then discarded as before.
+func daemonLog(cfg app.Config) (*os.File, *os.File) {
+	f, err := os.OpenFile(daemonLogFile(cfg), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, nil
+	}
+	return f, f
 }
 
 // runProxy runs the server in the foreground until interrupted.
@@ -219,6 +259,7 @@ func runProxy(cfg app.Config, addr string, opts serveOptions, takeover bool) err
 
 	proxySrv := proxy.New(store, cfg.Secret, cfg.Service)
 	proxySrv.SetQueueTimeout(opts.QueueTimeout)
+	proxySrv.SetShutdownTimeout(opts.ShutdownTimeout)
 	if opts.AffinityTTL > 0 {
 		proxySrv.SetAffinityTTL(opts.AffinityTTL)
 	}
@@ -266,22 +307,30 @@ func runProxy(cfg app.Config, addr string, opts serveOptions, takeover bool) err
 	}
 
 	// Pid file (see ownsPidFile): claim it only when this process is its
-	// owner, and remove it on exit only while it still names us — during a
-	// deploy hot handoff the replacement rewrites it before this (old)
-	// process exits, and blindly removing it would orphan the running
-	// proxy. A process that never owned it leaves it alone entirely.
+	// owner, and remove it — only while it still names us — twice over:
+	// when the drain starts, and on exit. The record names the serving
+	// instance; once SIGTERM closes the listener this process no longer
+	// serves, yet it may keep draining requests for many minutes, and a
+	// record pointing at it would make a fallback start, a rollback or the
+	// watchdog's rescue refuse with "already running" while nothing on the
+	// port answers. During a deploy hot handoff the replacement has already
+	// rewritten the file by then, so the release is a no-op — and blindly
+	// removing it would orphan the running proxy. A process that never
+	// owned it leaves it alone entirely.
 	pid := os.Getpid()
 	if ownsPidFile(cfg, pid, takeover) {
 		if err := writePid(cfg, pid); err == nil {
-			defer func() {
-				if readPid(cfg) == pid {
-					_ = os.Remove(pidFilePath(cfg))
-				}
+			releasePid := func() { removePidIf(cfg, pid) }
+			defer releasePid()
+			go func() {
+				<-ctx.Done()
+				releasePid()
 			}()
 		}
 	}
 
-	fmt.Printf("agentvault proxy listening on http://%s (pid %d)\n", addr, pid)
+	fmt.Printf("agentvault proxy listening on http://%s (pid %d; SIGTERM drains in-flight requests for up to %s)\n",
+		addr, pid, opts.ShutdownTimeout)
 	return proxySrv.ListenAndServe(ctx, addr)
 }
 
@@ -426,7 +475,12 @@ func stopCmd() *cobra.Command {
 			if err := p.Signal(syscall.SIGTERM); err != nil {
 				return fmt.Errorf("signal pid %d: %w", pid, err)
 			}
-			fmt.Printf("proxy stopped (pid %d)\n", pid)
+			// SIGTERM is the graceful stop: the listener closes at once and
+			// the process exits once its in-flight requests finish (bounded
+			// by the server's --shutdown-timeout, 15m by default), which
+			// may be minutes after this command returns. The record goes
+			// now: from here on nothing on the port is this process.
+			fmt.Printf("proxy stopped (pid %d): no new connections are accepted; in-flight requests finish in the background\n", pid)
 			removePidIf(cfg, pid)
 			return nil
 		},

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/zhezhe-star/AgentVault/internal/app"
+	"github.com/zhezhe-star/AgentVault/internal/proxy"
 )
 
 // sandboxConfig resolves a throwaway AGENTVAULT_HOME.
@@ -310,6 +311,43 @@ func TestServeTakeoverFlagThroughDaemonReexec(t *testing.T) {
 			t.Fatalf("daemon re-exec args lack %q: %q", want, with)
 		}
 	}
+	// The drain budget rides along: a zero value (options built by hand)
+	// re-execs the proxy default rather than an invalid "0s".
+	if i := indexOf(with, "--shutdown-timeout"); i < 0 || with[i+1] != proxy.DefaultShutdownTimeout.String() {
+		t.Fatalf("daemon re-exec must carry --shutdown-timeout %s: %q", proxy.DefaultShutdownTimeout, with)
+	}
+	opts.ShutdownTimeout = 30 * time.Minute
+	if with := opts.execArgs("127.0.0.1:8787"); !contains(with, "30m0s") || with[len(with)-1] != "--takeover" {
+		t.Fatalf("an explicit --shutdown-timeout must be carried, --takeover still last: %q", with)
+	}
+}
+
+// TestServeShutdownTimeoutFlagValidation: the drain is always bounded — the
+// flag rejects anything that would make the wait zero or negative.
+func TestServeShutdownTimeoutFlagValidation(t *testing.T) {
+	sandboxConfig(t)
+	for _, bad := range []string{"0s", "-5m"} {
+		err := runRoot("serve", "--addr", "127.0.0.1:0", "--shutdown-timeout", bad)
+		if err == nil || !strings.Contains(err.Error(), "--shutdown-timeout") {
+			t.Fatalf("serve --shutdown-timeout %s must be rejected naming the flag, got %v", bad, err)
+		}
+	}
+	// The default is the proxy's, so a bare serve re-execs the same budget
+	// deploy sizes its drain after.
+	cmd := serveCmd()
+	f := cmd.Flags().Lookup("shutdown-timeout")
+	if f == nil || f.DefValue != proxy.DefaultShutdownTimeout.String() {
+		t.Fatalf("--shutdown-timeout default = %v, want %s", f, proxy.DefaultShutdownTimeout)
+	}
+}
+
+func indexOf(list []string, s string) int {
+	for i, v := range list {
+		if v == s {
+			return i
+		}
+	}
+	return -1
 }
 
 func contains(list []string, s string) bool {

@@ -30,9 +30,13 @@ run: build
 # failed build aborts before the running proxy is ever touched. The CLI
 # deploy command (internal/deploy) starts the replacement beside the live
 # instance over SO_REUSEPORT, probes readiness (200ms interval, 10s cap),
-# then drains the old process; if the handoff bind fails (first upgrade
-# from a pre-REUSEPORT binary) it falls back to stop→start, and every
-# failure path restores the previous binary from bin/agentvault.prev.
+# then signals the old process and returns: the old instance closes its
+# listener at once and finishes its in-flight requests in the background
+# (bounded by its own --shutdown-timeout), so this target's last two steps
+# run immediately; `agentvault deploy --wait-drain` waits for the old
+# instance to exit instead. If the handoff bind fails (first upgrade from
+# a pre-REUSEPORT binary) it falls back to stop→start, and every failure
+# path restores the previous binary from bin/agentvault.prev.
 # The proxy's start arguments come from scripts/serve.args — the single
 # source shared with the watchdog rescue (scripts/watchdog.sh).
 SERVE_ARGS := scripts/serve.args
