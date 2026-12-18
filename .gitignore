@@ -5,3 +5,4 @@ bin/
 *.bak
 tmp-*-screenshots/
 .DS_Store
+fallback/fallback

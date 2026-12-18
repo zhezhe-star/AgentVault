@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  agentvault-fallback — deliberately dumb DeepSeek fallback proxy on
+  127.0.0.1:8789. Fully isolated from the main agent: own binary, own label,
+  own data dir (~/.config/agentvault-fallback), own logs. `make deploy`,
+  `serve stop` and com.agentvault.watchdog only ever touch the main proxy's
+  port (8787) and pid file, never this service; this service's KeepAlive is
+  independent too, so neither can resurrect or kill the other.
+-->
+<dict>
+    <key>Label</key>
+    <string>com.agentvault.fallback</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/zhezhu/.config/agentvault-fallback/bin/agentvault-fallback</string>
+        <string>-addr</string>
+        <string>127.0.0.1:8789</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/zhezhu/.config/agentvault-fallback/stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/zhezhu/.config/agentvault-fallback/stderr.log</string>
+</dict>
+</plist>
