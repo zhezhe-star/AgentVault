@@ -3,11 +3,13 @@
 // replacement is verifiably listening (hot handoff over SO_REUSEPORT), or —
 // when the handoff bind fails, e.g. the first upgrade from a pre-REUSEPORT
 // binary — after the caller has accepted the stop→start fallback. Once
-// signalled, the old process is given its whole drain budget to finish the
-// requests it already accepted (new connections are the replacement's by
-// then); SIGKILL past the budget is the last resort. Every failure path
-// leaves the previous instance serving, or explicitly rolls it back; build
-// failures never reach this code (the Makefile builds first).
+// signalled, the old process closes its listener at once (new connections
+// are the replacement's) and finishes the requests it already accepted in
+// the background, bounded by its own --shutdown-timeout; by default deploy
+// returns as soon as it is signalled, and with --wait-drain it waits out
+// that drain (SIGKILL past the budget as the last resort). Every failure
+// path leaves the previous instance serving, or explicitly rolls it back;
+// build failures never reach this code (the Makefile builds first).
 package deploy
 
 import (
@@ -29,23 +31,25 @@ import (
 const (
 	DefaultProbeInterval = 200 * time.Millisecond
 	DefaultProbeTimeout  = 10 * time.Second
-	// DrainSlack is how much longer deploy waits past the retiring proxy's
-	// own drain budget before resorting to SIGKILL: the proxy needs a
-	// moment after its deadline to close its stores and exit, and the poll
-	// below notices at ProbeInterval granularity.
+	// DrainSlack is how much longer --wait-drain waits past the retiring
+	// proxy's own drain budget before resorting to SIGKILL: the proxy needs
+	// a moment after its deadline to close its stores and exit, and the
+	// poll below notices at ProbeInterval granularity.
 	DrainSlack = time.Minute
-	// DefaultDrainTimeout is deploy's drain budget for the retiring
-	// instance(s): the proxy's own shutdown timeout plus slack. The two are
-	// one number seen from two sides — a budget shorter than the proxy's
-	// wait would SIGKILL it mid-drain and cut the very requests the drain
-	// exists to protect (TestDrainBudgetCoversProxyShutdownTimeout pins
-	// the relation). A --shutdown-timeout in the serve args raises the
-	// budget accordingly (DrainBudget). SIGKILL at the end of the budget
-	// is the last resort for a process that stopped draining, never the
-	// normal end of a handoff.
+	// DefaultDrainTimeout is the drain budget --wait-drain gives the
+	// retiring instance(s): the proxy's own shutdown timeout plus slack.
+	// The two are one number seen from two sides — a budget shorter than
+	// the proxy's wait would SIGKILL it mid-drain and cut the very requests
+	// the drain exists to protect
+	// (TestDrainBudgetCoversProxyShutdownTimeout pins the relation). A
+	// --shutdown-timeout in the serve args raises the budget accordingly
+	// (DrainBudget). SIGKILL at the end of the budget is the last resort
+	// for a process that stopped draining, never the normal end of a
+	// handoff. The default path does not use it at all: there the old
+	// process's own --shutdown-timeout is the only timeout floor.
 	DefaultDrainTimeout = proxy.DefaultShutdownTimeout + DrainSlack
-	// drainProgressInterval is how often a long drain reports that the old
-	// instance is still finishing requests.
+	// drainProgressInterval is how often a --wait-drain drain reports that
+	// the old instance is still finishing requests.
 	drainProgressInterval = 30 * time.Second
 )
 
@@ -91,7 +95,18 @@ type Options struct {
 	PrevBin       string // rollback binary; "" disables rollback
 	ProbeInterval time.Duration
 	ProbeTimeout  time.Duration
-	DrainTimeout  time.Duration
+	// WaitDrain keeps deploy running until the retired instance(s) have
+	// exited: progress every 30s, SIGKILL only past DrainTimeout, as the
+	// last resort. Default false: deploy returns once they are signalled
+	// and their listeners are closed, leaving them to finish in-flight
+	// requests in the background — the proxy bounds that itself
+	// (--shutdown-timeout), so `make deploy` is never held up for the
+	// length of an answer.
+	WaitDrain bool
+	// DrainTimeout is the --wait-drain budget (DefaultDrainTimeout;
+	// DrainBudget sizes it after a serve-args --shutdown-timeout). Unused
+	// on the default path.
+	DrainTimeout time.Duration
 	// ServeArgs are the production serve arguments forwarded to every start
 	// (replacement and rollback alike) after "serve" — the single source in
 	// scripts/serve.args, see LoadServeArgs. nil = the addr alone (the
@@ -200,20 +215,42 @@ func Run(o Options) error {
 	return nil
 }
 
-// drainOld signals the superseded instance(s) and waits for every one to
-// finish its in-flight requests and exit — the proxy's own drain, bounded
-// by proxy.DefaultShutdownTimeout or its --shutdown-timeout — within the
-// drain budget (DefaultDrainTimeout, never less than that bound plus
-// slack). SIGKILL past the budget is the last resort for a process that
-// stopped draining; the requests still in flight on it are cut then, and
-// the operator is told so.
+// drainOld signals the superseded instance(s). By default that is the end
+// of deploy's involvement: the old process closes its listener the moment
+// SIGTERM lands (so the handover of new connections to the replacement is
+// complete) and finishes its in-flight requests in the background, exiting
+// on its own by its --shutdown-timeout — the proxy's floor, not deploy's —
+// so `make deploy` returns in seconds even with a long answer in flight,
+// and the steps after it (refresh agentvault.prev, status) run at once.
+// One line names the pid(s) and that cap so the operator knows what is
+// still running and for how long it can be.
+//
+// --wait-drain keeps deploy in front of the drain for operators who want
+// to see it through: wait for every old process to exit within the drain
+// budget (DefaultDrainTimeout, never less than the proxy's cap plus
+// slack), report progress every 30s, and SIGKILL only past the budget, as
+// the last resort for a process that stopped draining.
 func drainOld(o Options, olds []int) error {
 	for _, old := range olds {
 		if err := o.Signal(old, syscall.SIGTERM); err != nil {
 			return fmt.Errorf("deploy: signal old pid %d: %w", old, err)
 		}
 	}
-	note("old proxy %s signalled; it finishes its in-flight requests before exiting (waiting up to %s)", joinInts(olds), o.DrainTimeout)
+	if !o.WaitDrain {
+		// The handover is complete only once the old listeners are gone:
+		// under SO_REUSEPORT a listener left open would keep taking new
+		// connections. The proxy closes its listener as SIGTERM arrives,
+		// so this is normally a single probe; a listener still open after
+		// the probe budget means a wedged old process, which is worth
+		// saying loudly rather than leaving to share the port unnoticed.
+		if stuck := awaitListenersClosed(o, olds); len(stuck) > 0 {
+			note("WARNING: old proxy %s still holds a LISTEN socket %s after SIGTERM and will keep taking new connections — inspect or kill it", joinInts(stuck), o.ProbeTimeout)
+		}
+		note("old proxy %s signalled: still draining in-flight requests in the background, exits on its own within %s (its --shutdown-timeout); deploy is not waiting — pass --wait-drain to wait, or watch proxy.log",
+			joinInts(olds), retiringDrainCap(o))
+		return nil
+	}
+	note("old proxy %s signalled; --wait-drain: waiting up to %s for it to finish its in-flight requests and exit", joinInts(olds), o.DrainTimeout)
 	start := time.Now()
 	deadline := start.Add(o.DrainTimeout)
 	progress := start.Add(drainProgressInterval)
@@ -238,6 +275,35 @@ func drainOld(o Options, olds []int) error {
 	}
 	note("WARNING: drain budget %s exhausted; SIGKILL sent to old proxy %s as a last resort — any request still in flight there was cut", o.DrainTimeout, joinInts(stuck))
 	return nil
+}
+
+// retiringDrainCap is the drain cap of the instance(s) being retired, as
+// far as deploy can know it: the --shutdown-timeout in the serve args they
+// run with, else the proxy default. Informational — the old process
+// enforces it itself; deploy never relies on it on the default path.
+func retiringDrainCap(o Options) time.Duration {
+	if d, err := ServeShutdownTimeout(o.ServeArgs); err == nil && d > 0 {
+		return d
+	}
+	return proxy.DefaultShutdownTimeout
+}
+
+// awaitListenersClosed polls until no old pid holds a LISTEN socket on the
+// port, within the probe budget, and returns the pids that still do.
+func awaitListenersClosed(o Options, olds []int) []int {
+	deadline := time.Now().Add(o.ProbeTimeout)
+	for {
+		var stuck []int
+		for _, old := range olds {
+			if o.PIDListens(old) {
+				stuck = append(stuck, old)
+			}
+		}
+		if len(stuck) == 0 || time.Now().After(deadline) {
+			return stuck
+		}
+		time.Sleep(o.ProbeInterval)
+	}
 }
 
 // note prints one operator-facing deploy line to stderr. Unlike the stage

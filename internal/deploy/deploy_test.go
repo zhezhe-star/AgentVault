@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -336,11 +337,97 @@ func TestRunAdoptedHandoffBindFailFallsBack(t *testing.T) {
 	}
 }
 
-// TestRunDrainWaitsForOldToFinish: the real proxy does not die on SIGTERM —
-// it closes its listener and keeps draining in-flight requests, possibly
-// for minutes. Deploy must wait that out without ever reaching for
-// SIGKILL, and only report success once the old process is gone.
-func TestRunDrainWaitsForOldToFinish(t *testing.T) {
+// TestRunDefaultReturnsWhileOldStillDraining: the default path. The real
+// proxy does not die on SIGTERM — it closes its listener and keeps draining
+// in-flight requests, possibly for minutes — and deploy must not be held
+// up by that: it returns success as soon as the old instance is signalled
+// (and its listener is gone), leaving the old process to finish and exit
+// on its own, and says so with the pid and the drain cap.
+func TestRunDefaultReturnsWhileOldStillDraining(t *testing.T) {
+	h := newHarness(t, 42, true, true)
+	h.listenOnStart = true
+	h.o.Signal = func(pid int, sig syscall.Signal) error {
+		h.events = append(h.events, "signal:"+strconv.Itoa(pid)+":"+sig.String())
+		if sig == syscall.SIGTERM {
+			h.listening[pid] = false // listener closed at once; the drain begins
+			h.alive[pid] = true      // ...and the process stays up, draining
+		}
+		return nil
+	}
+	h.o.DrainTimeout = time.Hour // irrelevant on this path: must not be waited
+	start := time.Now()
+	var out string
+	var err error
+	out = captureStderr(t, func() { err = Run(h.o) })
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("default deploy took %s with the old instance still draining; it must return right after SIGTERM", elapsed)
+	}
+	if !h.alive[42] {
+		t.Fatal("the test's old instance must still be draining after deploy returns")
+	}
+	if has(h.events, "signal:42:killed") || has(h.events, "rollback") {
+		t.Fatalf("the default path neither kills nor rolls back: %v", h.events)
+	}
+	for _, want := range []string{"[42]", proxy.DefaultShutdownTimeout.String(), "draining", "--wait-drain"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("hand-off note lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "WARNING") {
+		t.Fatalf("a clean hand-off must not warn:\n%s", out)
+	}
+}
+
+// TestRunDefaultNoteNamesServeArgsCap: with a --shutdown-timeout in the
+// serve args, the hand-off note names that cap, not the proxy default.
+func TestRunDefaultNoteNamesServeArgsCap(t *testing.T) {
+	h := newHarness(t, 42, true, true)
+	h.listenOnStart = true
+	h.o.ServeArgs = []string{"--addr", h.o.Addr, "--shutdown-timeout", "20m0s"}
+	var err error
+	out := captureStderr(t, func() { err = Run(h.o) })
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !strings.Contains(out, "within 20m0s") || strings.Contains(out, proxy.DefaultShutdownTimeout.String()) {
+		t.Fatalf("note must name the serve-args cap 20m0s:\n%s", out)
+	}
+}
+
+// TestRunDefaultWarnsWhenOldListenerStaysOpen: a wedged old process that
+// keeps its listener would keep taking new connections under SO_REUSEPORT;
+// the default path still returns (the replacement is serving) but says so
+// loudly instead of leaving it to share the port unnoticed.
+func TestRunDefaultWarnsWhenOldListenerStaysOpen(t *testing.T) {
+	h := newHarness(t, 42, true, true)
+	h.listenOnStart = true
+	h.o.Signal = func(pid int, sig syscall.Signal) error {
+		h.events = append(h.events, "signal:"+strconv.Itoa(pid)+":"+sig.String())
+		return nil // ignores SIGTERM entirely: listener stays open
+	}
+	var err error
+	out := captureStderr(t, func() { err = Run(h.o) })
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if h.listening[42] != true || h.alive[42] != true {
+		t.Fatal("test setup: the old instance must still be listening")
+	}
+	if !strings.Contains(out, "WARNING") || !strings.Contains(out, "still holds a LISTEN socket") || !strings.Contains(out, "[42]") {
+		t.Fatalf("a wedged old listener must be reported:\n%s", out)
+	}
+	if has(h.events, "signal:42:killed") {
+		t.Fatalf("the default path does not kill; it reports: %v", h.events)
+	}
+}
+
+// TestRunWaitDrainWaitsForOldToFinish: --wait-drain. The old process stays
+// up draining for a while; deploy waits that out without ever reaching for
+// SIGKILL, and only returns once the old process is gone.
+func TestRunWaitDrainWaitsForOldToFinish(t *testing.T) {
 	h := newHarness(t, 42, true, true)
 	h.listenOnStart = true
 	aliveChecks := 0
@@ -359,12 +446,18 @@ func TestRunDrainWaitsForOldToFinish(t *testing.T) {
 		aliveChecks++
 		return h.alive[pid]
 	}
+	h.o.WaitDrain = true
 	h.o.DrainTimeout = time.Second // room for the drain; must not be needed
-	if err := Run(h.o); err != nil {
+	var err error
+	out := captureStderr(t, func() { err = Run(h.o) })
+	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if aliveChecks < 5 {
-		t.Fatalf("deploy did not wait for the draining old process: %d alive check(s)", aliveChecks)
+		t.Fatalf("--wait-drain did not wait for the draining old process: %d alive check(s)", aliveChecks)
+	}
+	if h.alive[42] {
+		t.Fatal("--wait-drain returned while the old process was still alive")
 	}
 	if has(h.events, "signal:42:killed") {
 		t.Fatalf("a draining old process must never be SIGKILLed inside its budget: %v", h.events)
@@ -372,11 +465,15 @@ func TestRunDrainWaitsForOldToFinish(t *testing.T) {
 	if has(h.events, "rollback") {
 		t.Fatalf("a completed drain needs no rollback: %v", h.events)
 	}
+	if !strings.Contains(out, "exited after") {
+		t.Fatalf("--wait-drain must report the exit:\n%s", out)
+	}
 }
 
-// TestRunDrainBudgetExhaustedSIGKILLLastResort: an old process that never
-// stops draining is SIGKILLed — once, after the whole budget, as the last
-// thing deploy does — and the deploy itself still counts as done.
+// TestRunWaitDrainBudgetExhaustedSIGKILLLastResort: under --wait-drain an
+// old process that never stops draining is SIGKILLed — once, after the
+// whole budget, as the last thing deploy does — and the deploy itself
+// still counts as done.
 func TestRunDrainBudgetExhaustedSIGKILLLastResort(t *testing.T) {
 	h := newHarness(t, 42, true, true)
 	h.listenOnStart = true
@@ -387,9 +484,12 @@ func TestRunDrainBudgetExhaustedSIGKILLLastResort(t *testing.T) {
 		}
 		return nil // SIGTERM changes nothing: wedged
 	}
+	h.o.WaitDrain = true
 	h.o.DrainTimeout = 100 * time.Millisecond
 	start := time.Now()
-	if err := Run(h.o); err != nil {
+	var err error
+	out := captureStderr(t, func() { err = Run(h.o) })
+	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed < h.o.DrainTimeout {
@@ -401,12 +501,39 @@ func TestRunDrainBudgetExhaustedSIGKILLLastResort(t *testing.T) {
 	if has(h.events, "rollback") {
 		t.Fatalf("the replacement is serving; no rollback: %v", h.events)
 	}
+	if !strings.Contains(out, "WARNING") || !strings.Contains(out, "last resort") {
+		t.Fatalf("the SIGKILL fallback must be reported as such:\n%s", out)
+	}
 }
 
-// TestDrainBudgetCoversProxyShutdownTimeout pins the relation the drain
+// captureStderr runs fn with os.Stderr redirected into a pipe and returns
+// what was written (deploy's hand-off notes go to process stderr).
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	saved := os.Stderr
+	os.Stderr = w
+	done := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- string(b)
+	}()
+	fn()
+	os.Stderr = saved
+	_ = w.Close()
+	out := <-done
+	_ = r.Close()
+	return out
+}
+
+// TestDrainBudgetCoversProxyShutdownTimeout pins the relation --wait-drain
 // rests on: deploy's budget is the proxy's own wait plus slack, so the
 // proxy is never killed while it is still, legitimately, draining. Either
-// constant moving alone breaks this test.
+// constant moving alone breaks this test. (The default path never kills,
+// so it needs no budget.)
 func TestDrainBudgetCoversProxyShutdownTimeout(t *testing.T) {
 	if DefaultDrainTimeout < proxy.DefaultShutdownTimeout+DrainSlack {
 		t.Fatalf("DefaultDrainTimeout %s is below the proxy's drain %s + %s slack: the proxy would be SIGKILLed mid-drain",
@@ -602,6 +729,27 @@ func TestMakefileDeployOrder(t *testing.T) {
 	}
 	if !strings.Contains(body, "--serve-args $(SERVE_ARGS)") {
 		t.Fatalf("deploy must start the proxy from scripts/serve.args: %q", body)
+	}
+	// The production path is the fast one: deploy returns right after the
+	// old instance is signalled (it drains in the background), so the two
+	// steps after it — refreshing the rollback binary and printing status —
+	// run at once instead of after a drain. --wait-drain is the opt-in.
+	if strings.Contains(body, "--wait-drain") {
+		t.Fatalf("make deploy must use the default, non-waiting deploy: %q", body)
+	}
+	deployIdx, refreshIdx, statusIdx := -1, -1, -1
+	for i, l := range strings.Split(body, "\n") {
+		switch {
+		case strings.Contains(l, "agentvault deploy"):
+			deployIdx = i
+		case strings.HasPrefix(l, "\t@cp bin/agentvault bin/agentvault.prev"):
+			refreshIdx = i
+		case strings.Contains(l, "agentvault status"):
+			statusIdx = i
+		}
+	}
+	if deployIdx == -1 || refreshIdx == -1 || statusIdx == -1 || !(deployIdx < refreshIdx && refreshIdx < statusIdx) {
+		t.Fatalf("deploy → refresh agentvault.prev → status must follow each other in that order:\n%s", body)
 	}
 	wd, err := os.ReadFile("../../scripts/watchdog.sh")
 	if err != nil {
